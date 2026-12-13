@@ -1,4 +1,5 @@
 name: Build P.T. iPhone Test IPA
+# Selected backports; HDR and MetalFX remain excluded.
 on:
   workflow_dispatch:
   push:
