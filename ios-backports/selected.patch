@@ -1,0 +1,3509 @@
+diff --git a/shaders/light_main.glsl b/shaders/light_main.glsl
+index 66d5d0c..7b7e488 100644
+--- a/shaders/light_main.glsl
++++ b/shaders/light_main.glsl
+@@ -1,4 +1,5 @@
+ #include "common.glsl"
++#define PT_LIGHT_GBUFFER_LATE 1
+ #if defined(PT_RT_SHADOWS) || defined(PT_RT_CONTACT)
+ #include "rt_shadow.glsl"
+ #endif
+@@ -26,13 +27,6 @@ void main() {
+     Surface s;
+     s.P = ViewPosition(v, PixelNdc(v, gl_FragCoord.xy), depth);
+     s.world = (v.inv_view * vec4(s.P, 1.0)).xyz;
+-    vec4 g_normal = ImgFetch(IMG_NORMAL, pixel);
+-    vec4 g_material = ImgFetch(IMG_MATERIAL, pixel);
+-    s.N = DecodeNormal(g_normal.xyz);
+-    s.roughness = g_material.x;
+-    s.specular = g_material.y;
+-    s.material_u = g_material.z;
+-    s.translucency = g_material.w;
+     vec3 diffuse;
+     vec3 specular;
+ #if defined(PT_RT_SHADOWS) || defined(PT_RT_CONTACT)
+diff --git a/shaders/lighting.glsl b/shaders/lighting.glsl
+index abc3da2..243cc27 100644
+--- a/shaders/lighting.glsl
++++ b/shaders/lighting.glsl
+@@ -112,6 +112,16 @@ bool EvaluateLight(Light l, View v, Surface s, bool shadows, vec2 frag, out vec3
+     if (length(radiance) <= 1.0e-4) {
+         return false;
+     }
++#ifdef PT_LIGHT_GBUFFER_LATE
++    ivec2 pixel = ivec2(frag);
++    vec4 g_normal = ImgFetch(IMG_NORMAL, pixel);
++    vec4 g_material = ImgFetch(IMG_MATERIAL, pixel);
++    s.N = DecodeNormal(g_normal.xyz);
++    s.roughness = g_material.x;
++    s.specular = g_material.y;
++    s.material_u = g_material.z;
++    s.translucency = g_material.w;
++#endif
+     float shadow = 1.0;
+     if (l.info.x >= 0 && shadows) {
+ #ifdef PT_RT_SHADOWS
+diff --git a/shaders/luminance.comp b/shaders/luminance.comp
+index 964d13d..48f63a9 100644
+--- a/shaders/luminance.comp
++++ b/shaders/luminance.comp
+@@ -15,34 +15,60 @@ layout(std430, set = 1, binding = 5) buffer LuminanceOut {
+     vec2 partial[];
+ };
+ 
+-shared vec2 s_sum[256];
++float Half(float v) {
++    return unpackHalf2x16(packHalf2x16(vec2(v, 0.0))).x;
++}
+ 
+-void main() {
++vec3 Diffuse(ivec2 p, ivec2 size) {
++    return ImgFetch(IMG_DIFFUSE, clamp(p, ivec2(0), size - 1)).rgb;
++}
++
++vec3 QuarterTexel(ivec2 q, ivec2 quarter, ivec2 size) {
++    vec2 c = vec2(size) * ((vec2(q) + 0.5) / vec2(quarter));
++    ivec2 p0 = ivec2(floor(c));
++    vec2 f = c - vec2(p0);
++    vec3 a = mix(Diffuse(p0, size), Diffuse(p0 + ivec2(1, 0), size), f.x);
++    vec3 b = mix(Diffuse(p0 + ivec2(0, 1), size), Diffuse(p0 + ivec2(1, 1), size), f.x);
++    return mix(a, b, f.y);
++}
++
++vec2 MeterTexel(ivec2 t) {
++    t = ivec2(uvec2(t + 128) & 127u);
+     ivec2 size = ivec2(ImgSize(IMG_DIFFUSE));
+-    ivec2 base = ivec2(gl_GlobalInvocationID.xy) * 2;
+-    vec2 acc = vec2(0.0);
+-    for (int y = 0; y < 2; ++y) {
+-        for (int x = 0; x < 2; ++x) {
+-            ivec2 p = base + ivec2(x, y);
+-            if (all(lessThan(p, size))) {
+-                float depth = ImgFetch(IMG_DEPTH, p).x;
+-                if (depth > 0.0) {
+-                    acc += vec2(max(0.0, Luma709(ImgFetch(IMG_DIFFUSE, p).rgb)), 1.0);
+-                }
+-            }
++    ivec2 quarter = max(size >> 2, ivec2(1));
++    vec2 uv = (vec2(t) + 0.5) / 128.0 + 0.5 / vec2(quarter);
++    ivec2 q = ivec2(floor(uv * vec2(quarter))) % quarter;
++    ivec2 d = min(ivec2(floor(uv * vec2(size))), size - 1);
++    float depth = ImgFetch(IMG_DEPTH, d).x;
++    float y = 0.0;
++    if (depth > 0.0) {
++        vec3 c = QuarterTexel(q, quarter, size);
++        y = max(0.0, c.r * 0.21252441 + c.g * 0.71533203 + c.b * 0.07208252);
++        /* one NaN or infinite texel would turn the whole measurement and the eye adaptation with it */
++        if (isnan(y) || isinf(y)) {
++            y = 0.0;
+         }
+     }
+-    uint index = gl_LocalInvocationIndex;
+-    s_sum[index] = acc;
+-    barrier();
+-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+-        if (index < stride) {
+-            s_sum[index] += s_sum[index + stride];
+-        }
+-        barrier();
+-    }
+-    if (index == 0u) {
+-        uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+-        partial[group] = s_sum[0];
++    return vec2(Half(y), depth > 0.0 ? 1.0 : 0.0);
++}
++
++void main() {
++    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
++    if (any(greaterThanEqual(cell, ivec2(32)))) {
++        return;
+     }
++    int x = cell.x * 4;
++    int y = cell.y * 4;
++    vec2 a = MeterTexel(ivec2(x + 3, y - 1));
++    vec2 b = MeterTexel(ivec2(x + 4, y - 1));
++    vec2 c = MeterTexel(ivec2(x + 3, y));
++    vec2 d = MeterTexel(ivec2(x + 4, y));
++    vec2 e = MeterTexel(ivec2(x - 1, y - 1));
++    vec2 f = MeterTexel(ivec2(x, y - 1));
++    vec2 g = MeterTexel(ivec2(x - 1, y));
++    vec2 h = MeterTexel(ivec2(x, y));
++    float t1 = 0.25 * (a.x + b.x + c.x + d.x);
++    float t2 = 0.25 * (e.x + f.x + g.x + h.x);
++    float solid = min(min(min(a.y, b.y), min(c.y, d.y)), min(min(e.y, f.y), min(g.y, h.y)));
++    partial[cell.y * 32 + cell.x] = vec2(Half(0.25 * (3.0 * t1 + t2)), solid);
+ }
+diff --git a/src/engine/core/korean_text.h b/src/engine/core/korean_text.h
+index befbced..aaf02a0 100644
+--- a/src/engine/core/korean_text.h
++++ b/src/engine/core/korean_text.h
+@@ -10,6 +10,31 @@ struct Text { std::string_view key, text; };
+ // The option screen itself is game UI, while these labels and the PC extension pages are supplied by the port.
+ // Keep the wording based on the English UI rather than machine-translated platform strings.
+ inline constexpr Text kMenu[] = {
++    {"museum_riddle_listen","자, 잘 듣고 움직이지 마세요. 화장실이 급해도 참으세요."},
++    {"museum_riddle_message","방송이 이제 60초밖에 남지 않았지만, 라디오를 듣는 여러분께 전할 말이 있습니다."},
++    {"museum_riddle_sit_tight","그러니 가만히 앉아서 귀를 기울이세요."},
++    {"museum_peephole_message","라디오를 듣는 여러분께 전할 말이 있습니다."},
++    {"museum_sermon_01","눈을 감으세요."},
++    {"museum_sermon_02","라디오 소리에 귀를 기울이세요."},
++    {"museum_sermon_03","제 목소리가 들리나요?"},
++    {"museum_sermon_04","당신 영혼의 비명이 들리나요?"},
++    {"museum_sermon_05","선택합시다. 미래를 들려주는 제 목소리와,"},
++    {"museum_sermon_06","당신을 괴롭히는 생각 중에서요."},
++    {"museum_sermon_07","자, 무엇을 고르시겠어요?"},
++    {"museum_sermon_08","당신은 선택할 수 있습니다."},
++    {"museum_sermon_09","당신의 삶. 당신의 미래를요!"},
++    {"museum_sermon_10","현명한 당신은 이미 알아차렸을지도 모르겠군요."},
++    {"museum_sermon_11","그렇습니다. 75년 전의 라디오 드라마는 사실이었습니다."},
++    {"museum_sermon_12","그들은 여기, 우리 지구에 있습니다."},
++    {"museum_sermon_13","그리고 모든 것을 지켜보고 있습니다."},
++    {"museum_sermon_14","뉴스를 믿지 마세요."},
++    {"museum_sermon_15","경찰을 믿지 마세요."},
++    {"museum_sermon_16","그들은 이미 놈들에게 지배당하고 있습니다."},
++    {"museum_sermon_17","75년 동안 줄곧 그랬습니다."},
++    {"museum_sermon_18","오직 우리의 주인만이 놈들을 막을 수 있습니다."},
++    {"museum_sermon_19","당신에게는 권리가 있습니다. 우리 중 하나가 될 권리가요."},
++    {"museum_sermon_20","그러니 우리의 세계에 오신 것을 환영합니다."},
++    {"museum_sermon_21","곧 새로운 차원으로 향하는 문이 열릴 것입니다."},
+     {"op_options","옵션"},
+     {"op_back","뒤로"},
+     {"op_brightness_setting","밝기"},
+@@ -416,7 +441,7 @@ inline constexpr Text kMenu[] = {
+     {"pc_archive_man","남성"},
+     {"pc_archive_bathtub","욕조 속 시신"},
+     {"op_sub_czech","체코어"}, {"op_sub_polish","폴란드어"},
+-    {"pc_microphone_trigger_assign","마이크 트리거에 {input} 지정"},
++    {"pc_microphone_trigger_assign","마이크 트리거에 L2 + R2 지정"},
+     {"pc_note_microphone_trigger","마이크를 대신할 선택 입력입니다. 키보드와 양쪽 컨트롤러 트리거는 게임이 듣는 동안에만 작동합니다."},
+     {"pc_note_microphone_test","마이크와 음성 인식 결과를 테스트합니다."},
+     {"pc_fps_limit","프레임 제한"}, {"pc_unlimited","제한 없음"},
+diff --git a/src/engine/platform/settings.cpp b/src/engine/platform/settings.cpp
+index e1ff3a5..b19603b 100644
+--- a/src/engine/platform/settings.cpp
++++ b/src/engine/platform/settings.cpp
+@@ -108,6 +108,10 @@ bool LoadAppSettings(const std::filesystem::path& path, AppSettings& out) {
+     Read(v, "audio.volume", out.audio.volume);
+     Read(v, "voice.device", out.voice.device);
+     Read(v, "voice.key", out.voice.key);
++    Read(v, "audio.sound_captions", out.audio.sound_captions);
++    Read(v, "display.fps_counter", out.display.fps_counter);
++    Read(v, "input.gamepad_sensitivity", out.input.gamepad_sensitivity);
++    out.input.gamepad_sensitivity = std::clamp(out.input.gamepad_sensitivity, 0.1f, 5.0f);
+     Read(v, "upscaling.upscaler", out.upscaling.upscaler);
+     Read(v, "upscaling.quality", out.upscaling.quality);
+     Read(v, "upscaling.scale", out.upscaling.scale);
+@@ -201,6 +205,7 @@ bool SaveAppSettings(const std::filesystem::path& path, const AppSettings& s) {
+     std::ostringstream text;
+     text << "; P.T. port settings. The in-game options (brightness, subtitles, camera inversion) live in the save data.\n\n"
+          << "[display]\n"
++         << "fps_counter = " << s.display.fps_counter << "\n"
+          << "width = " << s.display.width << "\n"
+          << "height = " << s.display.height << "\n"
+          << "; 0 window, 1 borderless fullscreen, 2 exclusive fullscreen at the desktop mode (Alt+Enter toggles)\n"
+@@ -214,6 +219,7 @@ bool SaveAppSettings(const std::filesystem::path& path, const AppSettings& s) {
+          << "; black bars over and under the picture in play and in the cutscenes, not in the original: 0 off, 1 2.39:1, 2 1.85:1\n"
+          << "letterbox = " << s.display.letterbox << "\n\n"
+          << "[input]\n"
++         << "gamepad_sensitivity = " << s.input.gamepad_sensitivity << "\n"
+          << "mouse_sensitivity = " << s.input.mouse_sensitivity << "\n"
+          << "; per stick axis, as the original reads its pads (0.102 is the DualShock 4 dead zone)\n"
+          << "gamepad_dead_zone = " << s.input.gamepad_dead_zone << "\n"
+@@ -226,6 +232,7 @@ bool SaveAppSettings(const std::filesystem::path& path, const AppSettings& s) {
+          << "; person for the zoom and the cutscenes; 0 keeps the original's first person view\n"
+          << "third_person = " << (s.camera.third_person ? 1 : 0) << "\n\n"
+          << "[audio]\n"
++         << "sound_captions = " << s.audio.sound_captions << "\n"
+          << "volume = " << s.audio.volume << "\n\n"
+          << "[network]\n"
+          << "; at start, ask the release page whether a newer version exists (a small note in the PC settings); 0 sends nothing\n"
+diff --git a/src/engine/platform/settings.h b/src/engine/platform/settings.h
+index ca7a34e..73b9482 100644
+--- a/src/engine/platform/settings.h
++++ b/src/engine/platform/settings.h
+@@ -21,12 +21,14 @@ struct AppSettings {
+         int fps_limit = 0;
+ #endif
+         int letterbox = 0;
++        bool fps_counter = false;
+     } display;
+     struct Input {
+         float mouse_sensitivity = 1.0f;
+         /* 26/255 is the DualShock 4 dead zone the original applies per axis. */
+         float gamepad_dead_zone = 26.0f / 255.0f;
+         bool rumble = true;
++        float gamepad_sensitivity = 1.0f;
+     } input;
+     struct Camera {
+         float roll = 1.0f;
+@@ -34,6 +36,7 @@ struct AppSettings {
+     } camera;
+     struct Audio {
+         float volume = 1.0f;
++        bool sound_captions = false;
+     } audio;
+     struct Network {
+         bool check_updates = true;
+diff --git a/src/engine/render/free_camera.h b/src/engine/render/free_camera.h
+new file mode 100644
+index 0000000..54de417
+--- /dev/null
++++ b/src/engine/render/free_camera.h
+@@ -0,0 +1,30 @@
++#pragma once
++
++#include <algorithm>
++#include "engine/render/camera.h"
++
++namespace pt {
++struct FreeCameraControls {
++    glm::vec2 movement{0.0f};
++    glm::vec2 mouse_look{0.0f};
++    glm::vec2 right_stick{0.0f};
++    float rise = 0.0f;
++    bool fast = false;
++};
++
++inline void AdvanceFreeCamera(Camera& camera, const FreeCameraControls& input, float dt,
++                              bool invert_x, bool invert_y, float speed_scale = 1.0f) {
++    const glm::vec3 move = camera.Forward() * input.movement.y + camera.Right() * input.movement.x +
++                           glm::vec3(0.0f, input.rise, 0.0f);
++    camera.position += move * ((input.fast ? 6.0f : 1.5f) * speed_scale * dt);
++    const glm::vec2 look = input.mouse_look + input.right_stick * (2.5f * dt);
++    camera.yaw -= look.x * (invert_x ? -1.0f : 1.0f);
++    camera.pitch = std::clamp(camera.pitch - look.y * (invert_y ? -1.0f : 1.0f), -1.55f, 1.55f);
++}
++
++inline void LimitFreeCameraRange(Camera& camera, const glm::vec3& origin, float range) {
++    const glm::vec3 offset = camera.position - origin;
++    const float distance = glm::length(offset);
++    if (distance > range) camera.position = origin + offset * (range / distance);
++}
++}
+diff --git a/src/engine/render/ios_pipeline_cache.h b/src/engine/render/ios_pipeline_cache.h
+new file mode 100644
+index 0000000..eddbcaf
+--- /dev/null
++++ b/src/engine/render/ios_pipeline_cache.h
+@@ -0,0 +1,65 @@
++#pragma once
++#include "engine/render/vk.h"
++#include <SDL3/SDL.h>
++#include <filesystem>
++#include <fstream>
++#include <cstring>
++#include <map>
++#include <vector>
++namespace pt::vk {
++struct IosPipelineCacheState { VkPipelineCache handle = VK_NULL_HANDLE; std::filesystem::path path; };
++inline std::map<VkDevice, IosPipelineCacheState> ios_pipeline_caches;
++inline VkPipelineCache PipelineCacheFor(VkDevice device) {
++    const auto it = ios_pipeline_caches.find(device);
++    return it == ios_pipeline_caches.end() ? VK_NULL_HANDLE : it->second.handle;
++}
++inline void InitIosPipelineCache(VkDevice device, const VkPhysicalDeviceProperties& properties) {
++    auto& cache = ios_pipeline_caches[device];
++    if (char* pref = SDL_GetPrefPath("pt-port", "pt")) {
++        std::string name = "ios-pipelines-" + std::to_string(properties.vendorID) + "-" +
++            std::to_string(properties.deviceID) + "-" + std::to_string(properties.driverVersion) + ".bin";
++        cache.path = std::filesystem::path(pref) / name;
++        SDL_free(pref);
++    }
++    std::vector<char> data;
++    std::ifstream input(cache.path, std::ios::binary | std::ios::ate);
++    if (input && input.tellg() >= 32 && input.tellg() <= 64 * 1024 * 1024) {
++        data.resize(static_cast<size_t>(input.tellg())); input.seekg(0);
++        if (!input.read(data.data(), data.size())) data.clear();
++    }
++    // Reject incompatible or malformed cache headers before handing data to the driver.
++    if (!data.empty()) {
++        uint32_t h[4]{}; std::memcpy(h, data.data(), sizeof(h));
++        if (h[0] < 32 || h[0] > data.size() || h[1] != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
++            h[2] != properties.vendorID || h[3] != properties.deviceID ||
++            std::memcmp(data.data() + 16, properties.pipelineCacheUUID, VK_UUID_SIZE)) data.clear();
++    }
++    VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
++    info.initialDataSize = data.size(); info.pInitialData = data.empty() ? nullptr : data.data();
++    if (vkCreatePipelineCache(device, &info, nullptr, &cache.handle) != VK_SUCCESS) {
++        info.initialDataSize = 0; info.pInitialData = nullptr;
++        vkCreatePipelineCache(device, &info, nullptr, &cache.handle);
++    }
++}
++inline void SaveIosPipelineCache(VkDevice device) {
++    auto it = ios_pipeline_caches.find(device);
++    if (it == ios_pipeline_caches.end() || !it->second.handle || it->second.path.empty()) return;
++    auto& cache = it->second;
++    size_t size = 0;
++    if (vkGetPipelineCacheData(device, cache.handle, &size, nullptr) != VK_SUCCESS || !size || size > 64 * 1024 * 1024) return;
++    std::vector<char> data(size);
++    if (vkGetPipelineCacheData(device, cache.handle, &size, data.data()) != VK_SUCCESS) return;
++    auto temp = cache.path; temp += ".tmp";
++    { std::ofstream out(temp, std::ios::binary | std::ios::trunc); if (!out.write(data.data(), size)) return; }
++    std::error_code error; std::filesystem::rename(temp, cache.path, error);
++    if (error) std::filesystem::remove(temp, error);
++}
++inline void DestroyIosPipelineCache(VkDevice device) {
++    SaveIosPipelineCache(device);
++    const auto it = ios_pipeline_caches.find(device);
++    if (it != ios_pipeline_caches.end()) {
++        if (it->second.handle) vkDestroyPipelineCache(device, it->second.handle, nullptr);
++        ios_pipeline_caches.erase(it);
++    }
++}
++}
+diff --git a/src/engine/render/model_cache.cpp b/src/engine/render/model_cache.cpp
+index b6dee64..05ba677 100644
+--- a/src/engine/render/model_cache.cpp
++++ b/src/engine/render/model_cache.cpp
+@@ -324,9 +324,11 @@ const ModelEntry* ModelCache::Load(const std::string& path, const std::string& k
+                                    FmdlModel* parsed, const std::function<void(Vertex&)>* transform) {
+     auto it = entries_.find(key);
+     if (it != entries_.end()) {
++        if (stage_scope_ == 0) it->second.pinned = true;
+         return it->second.mesh ? &it->second : nullptr;
+     }
+     ModelEntry entry;
++    entry.pinned = stage_scope_ == 0 || keep || transform;
+     FmdlModel read;
+     FmdlModel& model = parsed ? *parsed : read;
+     if (!parsed) {
+@@ -427,6 +429,24 @@ bool ModelCache::ReadMesh(const std::string& path, MeshData& out) {
+     return true;
+ }
+ 
++void ModelCache::AddStageRef(const std::string& path) {
++    if (auto it = entries_.find(path); it != entries_.end()) ++it->second.stage_refs;
++}
++void ModelCache::ReleaseStageRef(const std::string& path) {
++    if (auto it = entries_.find(path); it != entries_.end() && it->second.stage_refs > 0) --it->second.stage_refs;
++}
++void ModelCache::ReleaseUnused() {
++    scene_.WaitIdle();
++    uint32_t released = 0;
++    for (auto it = entries_.begin(); it != entries_.end();) {
++        auto& e = it->second;
++        if (e.pinned || e.stage_refs) { ++it; continue; }
++        if (e.mesh) scene_.Destroy(*e.mesh);
++        it = entries_.erase(it); ++released;
++    }
++    LogInfo("iOS ending: released {} unused stage meshes; shared textures retained", released);
++}
++
+ void ModelCache::Clear() {
+     for (auto& [path, entry] : entries_) {
+         if (entry.mesh) {
+diff --git a/src/engine/render/model_cache.h b/src/engine/render/model_cache.h
+index 9fe1eff..21bb34c 100644
+--- a/src/engine/render/model_cache.h
++++ b/src/engine/render/model_cache.h
+@@ -25,6 +25,8 @@ struct ModelEntry {
+     std::vector<glm::vec3> bone_bind_world;
+     std::vector<glm::vec3> raw_positions;
+     bool skinned = false;
++    uint32_t stage_refs = 0;
++    bool pinned = false;
+ };
+ 
+ class ModelCache {
+@@ -36,6 +38,16 @@ public:
+                                 const std::function<void(Vertex&)>& transform = {});
+     std::unordered_set<std::string> Paths() const;
+     void Clear();
++    class StageScope {
++    public:
++        explicit StageScope(ModelCache& c) : cache(c) { ++cache.stage_scope_; }
++        ~StageScope() { --cache.stage_scope_; }
++        StageScope(const StageScope&) = delete;
++    private: ModelCache& cache;
++    };
++    void AddStageRef(const std::string& path);
++    void ReleaseStageRef(const std::string& path);
++    void ReleaseUnused();
+     bool ReadMesh(const std::string& path, MeshData& out);
+ 
+     uint32_t Loaded() const { return loaded_; }
+@@ -57,6 +69,7 @@ private:
+     std::vector<float> reflection_;
+     bool reflection_loaded_ = false;
+     std::unordered_map<std::string, ModelEntry> entries_;
++    int stage_scope_ = 0;
+     uint32_t loaded_ = 0;
+     uint32_t failed_ = 0;
+     uint32_t missing_textures_ = 0;
+diff --git a/src/engine/render/render_util.cpp b/src/engine/render/render_util.cpp
+index c327bd9..109fa5c 100644
+--- a/src/engine/render/render_util.cpp
++++ b/src/engine/render/render_util.cpp
+@@ -1,3 +1,4 @@
++#include "engine/render/ios_pipeline_cache.h"
+ #include "engine/render/render_util.h"
+ 
+ #include <cstddef>
+@@ -225,7 +226,7 @@ VkPipeline CreateGraphicsPipeline(VkDevice device, const PipelineDesc& desc) {
+     info.pDynamicState = &dynamic;
+     info.layout = desc.layout;
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    if (!vk::Check(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), desc.fragment ? desc.fragment : desc.vertex)) {
++    if (!vk::Check(vkCreateGraphicsPipelines(device, vk::PipelineCacheFor(device), 1, &info, nullptr, &pipeline), desc.fragment ? desc.fragment : desc.vertex)) {
+         pipeline = VK_NULL_HANDLE;
+     }
+     vkDestroyShaderModule(device, vert, nullptr);
+@@ -247,7 +248,7 @@ VkPipeline CreateComputePipeline(VkDevice device, VkPipelineLayout layout, const
+     info.stage.pName = "main";
+     info.layout = layout;
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    if (!vk::Check(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), shader)) {
++    if (!vk::Check(vkCreateComputePipelines(device, vk::PipelineCacheFor(device), 1, &info, nullptr, &pipeline), shader)) {
+         pipeline = VK_NULL_HANDLE;
+     }
+     vkDestroyShaderModule(device, module, nullptr);
+diff --git a/src/engine/render/renderer.cpp b/src/engine/render/renderer.cpp
+index e1c7a77..43e4154 100644
+--- a/src/engine/render/renderer.cpp
++++ b/src/engine/render/renderer.cpp
+@@ -1,3 +1,4 @@
++#include "engine/render/ios_pipeline_cache.h"
+ #include "engine/render/renderer.h"
+ 
+ #include <SDL3/SDL.h>
+@@ -284,7 +285,7 @@ bool Renderer::CreateCompositePipeline(VkFormat output_format) {
+     info.pColorBlendState = &blend;
+     info.pDynamicState = &dynamic;
+     info.layout = composite_layout_;
+-    const bool ok = vk::Check(vkCreateGraphicsPipelines(ctx_.device, VK_NULL_HANDLE, 1, &info, nullptr, &composite_pipeline_), "composite pipeline");
++    const bool ok = vk::Check(vkCreateGraphicsPipelines(ctx_.device, vk::PipelineCacheFor(ctx_.device), 1, &info, nullptr, &composite_pipeline_), "composite pipeline");
+     vkDestroyShaderModule(ctx_.device, vert, nullptr);
+     vkDestroyShaderModule(ctx_.device, frag, nullptr);
+     return ok;
+@@ -329,6 +330,7 @@ void Renderer::Resize(uint32_t, uint32_t) {
+ }
+ 
+ bool Renderer::BeginFrame(bool present) {
++    ctx_.ReapUploads(false);
+     Frame& frame = frames_[frame_index_];
+     streamline::BeginFrame();
+     ctx_.CheckDeviceLost(vkWaitForFences(ctx_.device, 1, &frame.in_flight, VK_TRUE, UINT64_MAX), "frame fence wait");
+@@ -814,7 +816,7 @@ VkPipeline Renderer::XrPipeline(VkFormat format) {
+         info.pColorBlendState = &blend;
+         info.pDynamicState = &dynamic;
+         info.layout = xr_layout_;
+-        if (!vk::Check(vkCreateGraphicsPipelines(ctx_.device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "xr copy pipeline")) {
++        if (!vk::Check(vkCreateGraphicsPipelines(ctx_.device, vk::PipelineCacheFor(ctx_.device), 1, &info, nullptr, &pipeline), "xr copy pipeline")) {
+             pipeline = VK_NULL_HANDLE;
+         }
+     }
+diff --git a/src/engine/render/scene_frame.cpp b/src/engine/render/scene_frame.cpp
+index 40d339d..bdff330 100644
+--- a/src/engine/render/scene_frame.cpp
++++ b/src/engine/render/scene_frame.cpp
+@@ -1494,8 +1494,8 @@ void SceneRenderer::RecordLighting(VkCommandBuffer cmd, const ViewSetup& view) {
+ 
+ void SceneRenderer::RecordLuminance(VkCommandBuffer cmd) {
+     FrameSlot& slot = slots_[renderer_->FrameIndex()];
+-    const uint32_t gx = (extent_.width + 31) / 32;
+-    const uint32_t gy = (extent_.height + 31) / 32;
++    const uint32_t gx = 2;
++    const uint32_t gy = 2;
+     if (gx * gy > 16384) {
+         return;
+     }
+@@ -1513,7 +1513,7 @@ void SceneRenderer::RecordLuminance(VkCommandBuffer cmd) {
+     dependency.memoryBarrierCount = 1;
+     dependency.pMemoryBarriers = &barrier;
+     vkCmdPipelineBarrier2(cmd, &dependency);
+-    slot.luminance_groups = gx * gy;
++    slot.luminance_groups = 32 * 32;
+ }
+ 
+ void SceneRenderer::UpdateReflectionTexture(const std::string& path) {
+@@ -2204,18 +2204,10 @@ void SceneRenderer::SettleExposure(const ExposureSettings& settings) {
+         EndLabel(cmd);
+     });
+     vmaInvalidateAllocation(renderer_->Context().allocator, slot.luminance.allocation, 0, VK_WHOLE_SIZE);
+-    const glm::vec2* partial = static_cast<const glm::vec2*>(slot.luminance.mapped);
+-    double sum = 0.0;
+-    double count = 0.0;
+-    for (uint32_t i = 0; i < slot.luminance_groups; ++i) {
+-        sum += partial[i].x;
+-        count += partial[i].y;
+-    }
++    const float measured = MeterLuminance(static_cast<const glm::vec2*>(slot.luminance.mapped), slot.luminance_groups);
+     adaptation_valid_ = true;
+-    if (count <= 0.0) {
+-        return;
+-    }
+-    const float raw = static_cast<float>(sum / count) / std::max(exposure_, 1.0e-12f);
++    if (measured < 0.0f) return;
++    const float raw = measured / std::max(exposure_, 1.0e-12f);
+     float ev = ev_;
+     for (int i = 0; i < 64; ++i) {
+         const float adapted = raw * std::exp2(ev);
+diff --git a/src/engine/render/scene_renderer.cpp b/src/engine/render/scene_renderer.cpp
+index 1f96981..1b3fea2 100644
+--- a/src/engine/render/scene_renderer.cpp
++++ b/src/engine/render/scene_renderer.cpp
+@@ -104,6 +104,8 @@ bool SceneRenderer::EnsureShadowTarget() {
+     return true;
+ }
+ 
++void SceneRenderer::WaitIdle() { vkDeviceWaitIdle(device_); }
++
+ bool SceneRenderer::Init(Renderer& renderer, TextureManager& textures) {
+     renderer_ = &renderer;
+     textures_ = &textures;
+@@ -1174,6 +1176,28 @@ void SceneRenderer::ReadTimestamps(FrameSlot& slot) {
+     stats_.gpu_ms = span(0, 6);
+ }
+ 
++float SceneRenderer::MeterLuminance(const glm::vec2* texels, uint32_t count) {
++    constexpr double kCap = 32.0;
++    double all = 0.0;
++    double covered = 0.0;
++    uint32_t n_covered = 0;
++    for (uint32_t i = 0; i < count; ++i) {
++        const float x = texels[i].x;
++        const double l = std::isfinite(x) ? std::min(std::log(static_cast<double>(std::max(x, 0.0f)) + 2.0), kCap) : std::log(2.0);
++        all += l;
++        if (texels[i].y > 0.5f) {
++            covered += l;
++            ++n_covered;
++        }
++    }
++    if (count == 0 || n_covered == 0) {
++        return -1.0f;
++    }
++    const double mean = n_covered < count ? covered / n_covered : all / count;
++    const float measured = static_cast<float>(std::exp(mean) - 2.0);
++    return std::isfinite(measured) ? std::max(measured, 0.0f) : -1.0f;
++}
++
+ void SceneRenderer::ReadMeasurements(FrameSlot& slot, float dt, const ExposureSettings& settings) {
+     if (slot.timed) {
+         ReadTimestamps(slot);
+@@ -1193,18 +1217,9 @@ void SceneRenderer::ReadMeasurements(FrameSlot& slot, float dt, const ExposureSe
+         return;
+     }
+     vmaInvalidateAllocation(renderer_->Context().allocator, slot.luminance.allocation, 0, VK_WHOLE_SIZE);
+-    const glm::vec2* partial = static_cast<const glm::vec2*>(slot.luminance.mapped);
+-    double sum = 0.0;
+-    double count = 0.0;
+-    for (uint32_t i = 0; i < slot.luminance_groups; ++i) {
+-        sum += partial[i].x;
+-        count += partial[i].y;
+-    }
++    const float measured = MeterLuminance(static_cast<const glm::vec2*>(slot.luminance.mapped), slot.luminance_groups);
+     slot.measured = false;
+-    if (count <= 0.0) {
+-        return;
+-    }
+-    const float measured = static_cast<float>(sum / count);
++    if (measured < 0.0f) return;
+     stats_.luminance = measured;
+     if (!adaptation_valid_ || !toggles.adaptation || !lighting_ || !lighting_->valid) {
+         return;
+@@ -1218,7 +1233,7 @@ void SceneRenderer::ReadMeasurements(FrameSlot& slot, float dt, const ExposureSe
+     if (std::abs(step) > std::abs(diff)) {
+         step = diff;
+     }
+-    ev_ += step;
++    if (std::isfinite(step)) ev_ += step;
+ }
+ 
+ namespace {
+diff --git a/src/engine/render/scene_renderer.h b/src/engine/render/scene_renderer.h
+index 6c9b165..9ba76f3 100644
+--- a/src/engine/render/scene_renderer.h
++++ b/src/engine/render/scene_renderer.h
+@@ -169,6 +169,7 @@ struct UpscaleStats {
+ 
+ class SceneRenderer {
+ public:
++    void WaitIdle();
+     bool Init(Renderer& renderer, TextureManager& textures);
+     void Shutdown();
+     bool LoadResources(Vfs& vfs);
+@@ -287,6 +288,7 @@ private:
+     void BuildShadowViews(const SceneLighting& lighting, const glm::vec3& eye);
+     void UploadFrame(FrameSlot& slot);
+     void SetTppFog(const TppAtmosphereSettings& tpp);
++    static float MeterLuminance(const glm::vec2* texels, uint32_t count);
+     void ReadMeasurements(FrameSlot& slot, float dt, const ExposureSettings& settings);
+     void SettleExposure(const ExposureSettings& settings);
+     float ExposureFor(float ev, const ExposureSettings& settings) const;
+diff --git a/src/engine/render/texture_manager.cpp b/src/engine/render/texture_manager.cpp
+index 3e2e2ca..0402a2a 100644
+--- a/src/engine/render/texture_manager.cpp
++++ b/src/engine/render/texture_manager.cpp
+@@ -348,7 +348,7 @@ uint32_t TextureManager::Create(const std::string& name, VkFormat format, std::s
+         }
+     }
+     vmaFlushAllocation(ctx_->allocator, staging.allocation, 0, total);
+-    ctx_->Submit([&](VkCommandBuffer cmd) {
++    ctx_->SubmitUpload([&](VkCommandBuffer cmd) {
+         vk::ImageBarrier(cmd, image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+         vkCmdCopyBufferToImage(cmd, staging.buffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, static_cast<uint32_t>(regions.size()),
+@@ -356,8 +356,7 @@ uint32_t TextureManager::Create(const std::string& name, VkFormat format, std::s
+         vk::ImageBarrier(cmd, image.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+-    });
+-    ctx_->DestroyBuffer(staging);
++    }, staging);
+     const uint32_t index = static_cast<uint32_t>(images_.size());
+     const bool cube_slot = cube && cube_slots_.size() < kMaxCubeTextures;
+     VkDescriptorImageInfo image_info{sampler_, image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+diff --git a/src/engine/render/vfx_pass.cpp b/src/engine/render/vfx_pass.cpp
+index 1c8c44e..f1ffa01 100644
+--- a/src/engine/render/vfx_pass.cpp
++++ b/src/engine/render/vfx_pass.cpp
+@@ -1,3 +1,4 @@
++#include "engine/render/ios_pipeline_cache.h"
+ #include "engine/render/vfx_pass.h"
+ 
+ #include <algorithm>
+@@ -161,6 +162,17 @@ bool VfxPass::Init(Renderer& renderer, TextureManager& textures, Vfs& vfs) {
+         std::memset(slot.fog.mapped, 0, 2 * kFogStride);
+         vmaFlushAllocation(renderer.Context().allocator, slot.fog.allocation, 0, 2 * kFogStride);
+     }
++    for (uint8_t blend = 0; blend <= static_cast<uint8_t>(vfx::BlendMode::Opaque); ++blend) {
++        for (bool cull : {false, true}) {
++            if (!Pipeline({VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, blend, true, cull, false})) return false;
++            const auto mode = static_cast<vfx::BlendMode>(blend);
++            if (mode == vfx::BlendMode::Alpha || mode == vfx::BlendMode::Add || mode == vfx::BlendMode::Sub)
++                if (!Pipeline({VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_D32_SFLOAT, blend, true, cull, true})) return false;
++            if (!Pipeline({VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_UNDEFINED, blend, false, cull, false})) return false;
++        }
++    }
++    vk::SaveIosPipelineCache(device_);
++    LogInfo("iOS: particle pipelines warmed and cache saved before gameplay");
+     return true;
+ }
+ 
+@@ -316,7 +328,7 @@ VkPipeline VfxPass::Pipeline(const PipelineKey& key) {
+     info.pDynamicState = &dynamic;
+     info.layout = layout_;
+     VkPipeline pipeline = VK_NULL_HANDLE;
+-    if (!vk::Check(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline), "vfx pipeline")) {
++    if (!vk::Check(vkCreateGraphicsPipelines(device_, vk::PipelineCacheFor(device_), 1, &info, nullptr, &pipeline), "vfx pipeline")) {
+         pipeline = VK_NULL_HANDLE;
+     }
+     pipelines_.emplace_back(key, pipeline);
+diff --git a/src/engine/render/vk_context.cpp b/src/engine/render/vk_context.cpp
+index f6a961d..527ed49 100644
+--- a/src/engine/render/vk_context.cpp
++++ b/src/engine/render/vk_context.cpp
+@@ -1,4 +1,5 @@
+ #include "engine/render/vk_context.h"
++#include "engine/render/ios_pipeline_cache.h"
+ 
+ #include <SDL3/SDL.h>
+ #include <SDL3/SDL_vulkan.h>
+@@ -406,6 +407,7 @@ bool Context::Init(SDL_Window* window, bool validation) {
+     if (hooks) {
+         hooks->DeviceCreated(*this);
+     }
++    InitIosPipelineCache(device, properties);
+     return true;
+ }
+ 
+@@ -416,6 +418,7 @@ void Context::Shutdown() {
+         ClosePresentTrace();
+         DestroySwapchain();
+         if (upload_pool_) {
++            ReapUploads(true);
+             vkDestroyCommandPool(device, upload_pool_, nullptr);
+         }
+         if (allocator) {
+@@ -424,6 +427,7 @@ void Context::Shutdown() {
+         if (before_device_destroy) {
+             before_device_destroy();
+         }
++        DestroyIosPipelineCache(device);
+         vkDestroyDevice(device, nullptr);
+     }
+     if (surface) {
+@@ -838,6 +842,48 @@ void Context::DestroyBuffer(Buffer& buffer) {
+     buffer = Buffer{};
+ }
+ 
++void Context::ReapUploads(bool wait) {
++    for (auto it = pending_uploads_.begin(); it != pending_uploads_.end();) {
++        const VkResult result = wait ? vkWaitForFences(device, 1, &it->fence, VK_TRUE, UINT64_MAX)
++                                     : vkGetFenceStatus(device, it->fence);
++        if (result == VK_NOT_READY) { ++it; continue; }
++        CheckDeviceLost(result, "texture upload retirement");
++        if (!Check(result, "texture upload retirement")) FatalError("Texture upload retirement failed", surface != VK_NULL_HANDLE);
++        pending_upload_bytes_ -= it->staging.size;
++        DestroyBuffer(it->staging);
++        vkDestroyFence(device, it->fence, nullptr);
++        vkFreeCommandBuffers(device, upload_pool_, 1, &it->cmd);
++        it = pending_uploads_.erase(it);
++    }
++}
++
++void Context::SubmitUpload(const std::function<void(VkCommandBuffer)>& record, Buffer& staging) {
++    auto check = [&](VkResult result, const char* where) {
++        CheckDeviceLost(result, where);
++        if (!Check(result, where)) FatalError(where, surface != VK_NULL_HANDLE);
++    };
++    ReapUploads(false);
++    if (pending_upload_bytes_ + staging.size > 64ull * 1024 * 1024) ReapUploads(true);
++    PendingUpload pending{};
++    VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    alloc.commandPool = upload_pool_; alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; alloc.commandBufferCount = 1;
++    check(vkAllocateCommandBuffers(device, &alloc, &pending.cmd), "texture upload command allocation");
++    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    check(vkBeginCommandBuffer(pending.cmd, &begin), "texture upload begin");
++    record(pending.cmd);
++    check(vkEndCommandBuffer(pending.cmd), "texture upload end");
++    VkCommandBufferSubmitInfo info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO}; info.commandBuffer = pending.cmd;
++    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2}; submit.commandBufferInfoCount = 1; submit.pCommandBufferInfos = &info;
++    VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    check(vkCreateFence(device, &fence, nullptr, &pending.fence), "texture upload fence");
++    // Same graphics queue: transfers and barriers precede subsequent draw submissions.
++    check(vkQueueSubmit2(queue, 1, &submit, pending.fence), "asynchronous texture upload");
++    pending.staging = staging; staging = {};
++    pending_upload_bytes_ += pending.staging.size;
++    pending_uploads_.push_back(pending);
++}
++
+ void Context::Submit(const std::function<void(VkCommandBuffer)>& record) {
+     VkCommandBufferAllocateInfo alloc{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+     alloc.commandPool = upload_pool_;
+diff --git a/src/engine/render/vk_context.h b/src/engine/render/vk_context.h
+index 2bd3cdd..0928a2d 100644
+--- a/src/engine/render/vk_context.h
++++ b/src/engine/render/vk_context.h
+@@ -79,6 +79,8 @@ public:
+     void DestroyBuffer(Buffer& buffer);
+ 
+     void Submit(const std::function<void(VkCommandBuffer)>& record);
++    void SubmitUpload(const std::function<void(VkCommandBuffer)>& record, Buffer& staging);
++    void ReapUploads(bool wait = false);
+     bool Upload(Buffer& dst, const void* data, VkDeviceSize size);
+ 
+     VkInstance instance = VK_NULL_HANDLE;
+@@ -133,6 +135,9 @@ private:
+     uint64_t display_poll_ns_ = 0, display_log_ns_ = 0, display_arrival_ns_ = 0;
+     uint32_t next_present_id_ = 1, last_present_id_ = 0;
+     std::vector<uint64_t> display_times_;
++    struct PendingUpload { VkCommandBuffer cmd; VkFence fence; Buffer staging; };
++    std::vector<PendingUpload> pending_uploads_;
++    VkDeviceSize pending_upload_bytes_ = 0;
+     VkCommandPool upload_pool_ = VK_NULL_HANDLE;
+     SwapchainHooks* swapchain_owner_ = nullptr;
+ };
+diff --git a/src/game/archive.cpp b/src/game/archive.cpp
+index c21ed3b..18141da 100644
+--- a/src/game/archive.cpp
++++ b/src/game/archive.cpp
+@@ -18,7 +18,9 @@ constexpr std::string_view kNotePhoto = "pc_note_archive_photo";
+ constexpr std::string_view kNoteDemo = "pc_note_archive_demo";
+ constexpr std::string_view kNoteModel = "pc_note_archive_model";
+ 
++// The rows, in the order the pages list them. Assets are paths and names in the player's own game data; nothing here is game data.
+ constexpr ArchiveEntry kEntries[] = {
++    // the subliminal service (gameplay.md 11): its ten strings, the noise of its flashes and the peephole's overlay sprite
+     {.id = "sub01", .section = S::Images, .media = M::String, .label = "pc_archive_sub", .number = 1,
+      .asset = "/Assets/sh/effect/vfx_pic/text/text_sub01_alp.ftex", .unlock = "sub:1", .note = kNoteImage},
+     {.id = "sub02", .section = S::Images, .media = M::String, .label = "pc_archive_sub", .number = 2,
+@@ -46,6 +48,7 @@ constexpr ArchiveEntry kEntries[] = {
+     {.id = "peephole_mask", .section = S::Images, .media = M::Image, .label = "pc_archive_peephole_mask",
+      .asset = "/Assets/sh/effect/vfx_pic/holl/holl_002_alp.ftex", .unlock = "overlay", .note = kNoteImage},
+ 
++    // spoken lines: the radio's caster, the phone, the peephole, the bag and the fetus (formats/audio.md, SAL3)
+     {.id = "radio_news", .section = S::Voices, .media = M::Sound, .label = "pc_archive_radio_news", .asset = "Play_radio_f010",
+      .extra = "tria1000_101010", .unlock = "voice:tria1000_101010", .note = kNoteVoice},
+     {.id = "radio_news2", .section = S::Voices, .media = M::Sound, .label = "pc_archive_radio_news2", .asset = "Play_radio_f050",
+@@ -76,13 +79,14 @@ constexpr ArchiveEntry kEntries[] = {
+      .extra = "tria1000_171010", .unlock = "voice:tria1000_171010", .note = kNoteVoice},
+     {.id = "peephole_voice", .section = S::Voices, .media = M::Sound, .label = "pc_archive_peephole_voice", .asset = "Play_Peephole_Theater",
+      .extra = "tria1000_151010", .unlock = "event:Play_Peephole_Theater", .note = kNoteVoice},
+-    {.id = "bag", .section = S::Voices, .media = M::Dialogue, .label = "pc_archive_bag", .asset = "pab0", .extra = "TRIA1000_111010_0_mib",
++    {.id = "bag", .section = S::Voices, .media = M::Dialogue, .label = "pc_archive_bag", .asset = "pab", .extra = "TRIA1000_111010_0_mib",
+      .unlock = "voice:tria1000_111010", .note = kNoteVoice},
+     {.id = "fetus_1", .section = S::Voices, .media = M::Sound, .label = "pc_archive_fetus", .number = 1, .asset = "Play_voice_baby_mimicry_01",
+      .extra = "tria1000_121010", .unlock = "voice:tria1000_121010", .note = kNoteVoice},
+     {.id = "fetus_2", .section = S::Voices, .media = M::Sound, .label = "pc_archive_fetus", .number = 2, .asset = "Play_voice_baby_mimicry_02",
+      .extra = "tria1000_1g1010", .unlock = "voice:tria1000_1g1010", .note = kNoteVoice},
+ 
++    // the photo pieces (gameplay.md 6.4, nazo.cpp kPieces) and the photo they make in the frame on the wall
+     {.id = "photo_lisa", .section = S::Photos, .media = M::Photo, .label = "pc_archive_photo_lisa",
+      .asset = "/Assets/sh/environ/object/shsb/label/shsb_labl001/scenes/shsb_labl001_mapc004.fmdl", .unlock = "photo:PhotoLisa", .note = kNotePhoto},
+     {.id = "photo_tree", .section = S::Photos, .media = M::Photo, .label = "pc_archive_photo_tree",
+@@ -98,6 +102,7 @@ constexpr ArchiveEntry kEntries[] = {
+     {.id = "photo_complete", .section = S::Photos, .media = M::Photo, .label = "pc_archive_photo_complete", .unlock = "photo:complete",
+      .note = kNotePhoto},
+ 
++    // the demos, in the order the game plays them (demo.md 1); a hallway demo plays on its floor with that floor's light and doors
+     {.id = "preface", .section = S::Cutscenes, .media = M::Demo, .label = "pc_archive_preface", .asset = "gc_p02_500", .extra = "preface",
+      .floor = "f000", .note = kNoteDemo},
+     {.id = "awakening", .section = S::Cutscenes, .media = M::Demo, .label = "pc_archive_awakening", .asset = "gc_p00_022", .extra = "opening",
+@@ -160,6 +165,7 @@ constexpr ArchiveEntry kEntries[] = {
+     {.id = "teaser", .section = S::Cutscenes, .media = M::Demo, .label = "pc_archive_teaser", .asset = "gc_p06_010_final", .extra = "teaser",
+      .floor = "f160", .unlock = "finished", .note = kNoteDemo},
+ 
++    // models: the gimmicks with their own motions (ShGimmickSetUp.lua), the characters of the demos and the things of the hallway
+     {.id = "lisa_stand", .section = S::Models, .media = M::Model, .label = "pc_archive_lisa_stand", .asset = "Ocho", .extra = "OchoStop",
+      .floor = "f010", .unlock = "gimmick:Ocho", .note = kNoteModel},
+     {.id = "lisa_walk", .section = S::Models, .media = M::Model, .label = "pc_archive_lisa_walk", .asset = "Ocho", .extra = "Ocho",
+@@ -196,6 +202,8 @@ constexpr ArchiveEntry kEntries[] = {
+     {.id = "man", .section = S::Models, .media = M::Model, .label = "pc_archive_man", .asset = "/Assets/sh/chara/plr/Scenes/plr0_main0_def.fmdl",
+      .floor = "f010", .unlock = "demo:gc_p06_010_final", .note = kNoteModel},
+ 
++    // content the game holds but never shows (fix-extras2's findings, docs/unused-content.md when it lands): opened by finishing the
++    // game once. The body in the bathtub is named by the task; the port's Game+ shows it in play (Game::Update)
+     {.id = "bathtub_lisa", .section = S::Unused, .media = M::Model, .label = "pc_archive_bathtub",
+      .asset = "/Assets/sh/environ/object/shsb/bath/shsb_bath001/scenes/shsb_bath001_ocho001.fmdl", .floor = "f010", .unlock = "finished",
+      .note = "pc_note_archive_unused"},
+@@ -296,6 +304,7 @@ std::string_view ArchiveSectionCover(ArchiveSection section) {
+ 
+ int ArchiveThumbnailFrames(const ArchiveEntry& entry) {
+     if (entry.media == ArchiveMedia::Model) return 30;
++    // the preface and the first awakening open on black; the teaser is played fast to its street
+     if (entry.id == "preface" || entry.id == "awakening") return 420;
+     if (entry.id == "teaser") return 60;
+     if (entry.id == "ending") return 600;
+diff --git a/src/game/archive.h b/src/game/archive.h
+index ed7f538..612b97f 100644
+--- a/src/game/archive.h
++++ b/src/game/archive.h
+@@ -7,42 +7,71 @@
+ 
+ namespace pt::game {
+ 
++// The Archive (PC extra, Extras page; docs/gameplay.md 14.7): a museum of the game's own content, read from the player's installed
++// game data at run time. Nothing of the base game changes: the pictures and sounds are shown and played as the game has them, and the
++// cutscenes and models run in a session of their own (archive_theater.h) while the player's game stays paused behind the menu.
++// Every entry is one row of this table; a new entry (the unused content fix-extras2 lists) is one more row.
+ enum class ArchiveSection : uint8_t { Images, Voices, Photos, Cutscenes, Models, Unused };
+ inline constexpr int kArchiveSectionCount = 6;
+ 
+ enum class ArchiveMedia : uint8_t {
++    // a texture (asset: its .ftex), full screen
+     Image,
++    // a subliminal string (asset: its _alp .ftex, alpha only), full screen in the subliminal service's shading
+     String,
++    // a sound event (asset: the event name) with the transcript of its subtitle (extra: the subtitle id)
+     Sound,
++    // a gimmick dialogue (asset: the speaker's model prefix, extra: the marker condition), as the bag and the baby talk
+     Dialogue,
++    // a photo piece (asset: its .fmdl), or with no asset the photo the pieces make in the frame
+     Photo,
++    // a demo (asset: the demo id; extra: how it starts, ArchiveDemoStart) in the theater
+     Demo,
++    // a model (asset: a .fmdl, or a gimmick name with extra: its motion key) in the theater's model viewer
+     Model,
+ };
+ 
+ struct ArchiveEntry {
++    // stable name: the unlock record (pt.ini [progress] archive) and the input script's `sarchive`
+     std::string_view id;
+     ArchiveSection section = ArchiveSection::Images;
+     ArchiveMedia media = ArchiveMedia::Image;
++    // text key (pc_settings.cpp and the language tables); "{1}" in its text takes `number`. A key starting with "pc_loop_" is a
++    // loop browser label and gets " (number)" after it when number > 0
+     std::string_view label;
+     int number = 0;
+     std::string_view asset;
+     std::string_view extra;
++    // Demo, Model: the floor the theater's session plays it on
+     std::string_view floor;
++    // what reaching it in play records (Game::NoteArchive): "" is "demo:<asset>" for demos and the entry's own id otherwise.
++    // Keys: sub:<1..10>, noise, overlay, voice:<subtitle id>, event:<sound event>, photo:<piece>, photo:complete, demo:<id>,
++    // gimmick:<name>, finished (the game was finished once)
+     std::string_view unlock;
++    // the help line's text key
+     std::string_view note;
+ };
+ 
+ std::span<const ArchiveEntry> ArchiveEntries();
+ const ArchiveEntry* FindArchiveEntry(std::string_view id);
++// the unlock key of an entry (ArchiveEntry::unlock, or its default)
+ std::string ArchiveUnlockKey(const ArchiveEntry& entry);
++// a key some entry is unlocked by (Game::NoteArchive keeps only these)
+ bool IsArchiveUnlockKey(std::string_view key);
++// the section's title text key and its row's help text key
+ std::string_view ArchiveSectionTitle(ArchiveSection section);
+ std::string_view ArchiveSectionNote(ArchiveSection section);
++// the row label of an entry in a language: its text with {1}, or a loop label with its number
+ std::string ArchiveLabel(const ArchiveEntry& entry, int language);
++// the plaque's second line under an exhibit of the Museum: the entry's names in the game's data (its asset's stem, its motion,
++// subtitle or floor), the same in every language
+ std::string ArchiveCaption(const ArchiveEntry& entry);
++// the entry whose picture stands for this one on the Museum's wall when it has none of its own (a voice: what speaks it, the
++// radio, the phone, the bag...); empty when the entry has its own
+ std::string_view ArchivePictureOf(const ArchiveEntry& entry);
++// the exhibit whose picture is on a hall's doorway (the Museum's halls page) when it is open; another open one stands in else
+ std::string_view ArchiveSectionCover(ArchiveSection section);
++// the Museum's thumbnail capture (main.cpp, --make-museum-previews): the frames the theater shows the entry before its shot
+ int ArchiveThumbnailFrames(const ArchiveEntry& entry);
+ 
+ }
+diff --git a/src/game/archive_model_camera.h b/src/game/archive_model_camera.h
+new file mode 100644
+index 0000000..ef1a19e
+--- /dev/null
++++ b/src/game/archive_model_camera.h
+@@ -0,0 +1,74 @@
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <string_view>
++
++#include <glm/glm.hpp>
++
++#include "engine/render/camera.h"
++#include "engine/render/scene_lighting.h"
++
++namespace pt::game {
++
++inline constexpr float kArchiveModelEv = 0.0f;
++
++inline float ArchiveModelFrontYaw(std::string_view id, float placement_yaw) {
++    return placement_yaw + (id == "radio" ? glm::radians(90.0f) : 0.0f);
++}
++
++// The museum draws no room geometry. Its lights therefore belong to the orbit camera,
++// rather than to the start room or the player's flashlight. Scale their intensity with
++// distance squared so a phone and Lisa receive the same illumination.
++inline void LightArchiveModel(SceneLighting& lighting, const Camera& camera, const glm::vec3& center,
++                              float radius, float ev) {
++    lighting = SceneLighting{};
++    lighting.valid = true;
++    const float reach = std::max(radius, 0.05f) * 4.0f;
++    const glm::vec3 toward_camera = -camera.Forward();
++    const glm::vec3 offsets[] = {
++        toward_camera - camera.Right() * 0.65f + camera.Up() * 0.8f,
++        toward_camera + camera.Right() * 0.9f + camera.Up() * 0.15f,
++        -toward_camera + camera.Up() * 0.8f,
++    };
++    const float strengths[] = {0.65f, 0.3f, 0.25f};
++    for (size_t i = 0; i < 3; ++i) {
++        SceneLight light;
++        light.id = 0x4D555345554D0000ull + i;
++        light.name = "Museum";
++        light.position = center + glm::normalize(offsets[i]) * reach;
++        light.intensity = glm::vec3(strengths[i] * reach * reach);
++        light.inner_range = reach * 0.1f;
++        light.outer_range = reach * 4.0f;
++        light.source_radius = reach * 0.15f;
++        light.specular_scale = 0.35f;
++        lighting.lights.push_back(light);
++    }
++    lighting.exposure.pinned = true;
++    lighting.exposure.pinned_ev = ev;
++    lighting.exposure.compensation = 0.0f;
++    for (float& compensation : lighting.exposure.add_comp) compensation = 0.0f;
++    lighting.exposure.bloom_weight = 0.0f;
++    lighting.screen.color_scale = glm::vec3(1.0f);
++    lighting.screen.film_grain = false;
++    lighting.screen.screen_distortion = false;
++    lighting.screen.depth_of_field = false;
++    lighting.screen.motion_blur = false;
++    lighting.screen.local_reflections = false;
++}
++
++// Move the model's look point in the camera plane. The limit is relative to the framing chosen at StartModel,
++// so panning can reveal the face or other details without losing the model altogether.
++inline glm::vec3 PanArchiveModel(const glm::vec3& target, const glm::vec3& home, const glm::vec3& right,
++                                 const glm::vec3& up, glm::vec2 input, float dt, float distance, float radius) {
++    if (!(dt > 0.0f) || !std::isfinite(dt)) return target;
++    const float extent = std::max(radius, 0.05f);
++    const glm::vec3 direction = right * input.x - up * input.y;
++    const glm::vec3 moved = target + direction * (std::max(distance, extent) * 0.8f * dt);
++    const glm::vec3 offset = moved - home;
++    const float limit = extent * 1.5f;
++    const float length = glm::length(offset);
++    return length > limit ? home + offset * (limit / length) : moved;
++}
++
++}
+diff --git a/src/game/archive_theater.cpp b/src/game/archive_theater.cpp
+index fa0009a..41a8a10 100644
+--- a/src/game/archive_theater.cpp
++++ b/src/game/archive_theater.cpp
+@@ -11,6 +11,7 @@
+ #include "engine/render/model_cache.h"
+ #include "engine/render/scene_renderer.h"
+ #include "game/archive.h"
++#include "game/archive_model_camera.h"
+ #include "game/game.h"
+ #include "game/game_sound.h"
+ #include "game/input_script.h"
+@@ -20,15 +21,21 @@ namespace pt::game {
+ namespace {
+ 
+ constexpr double kDemoFps = 59.94;
++// the ending's narration over black ends and the street fades in (gc_p06_010_final's FadeIn at frame 2415): the teaser starts there
+ constexpr double kTeaserFrame = 2410.0;
+ constexpr float kTeaserRate = 30.0f;
++// the boot of the theater's session gives up after this long without reaching its picture
+ constexpr double kBootLimit = 90.0;
++// a demo that has not started this long after its play gives up
+ constexpr double kStartLimit = 15.0;
++// the model viewer's spot: this far from the start room's player start toward its door, under the light over the door
+ constexpr float kSpotAhead = 1.0f;
++// a model lower than this stands this high, at a table's height
+ constexpr float kTableBelow = 0.6f;
+ constexpr float kTableHeight = 0.85f;
+ constexpr const char* kTrapDemo = "ShTrapExecRelativeStageDemoPlayCallbackDataElement";
+ 
++// the walk of the loop browser's previews (main.cpp LoopPreviewRoute): out of the start room through its door, then the hallway
+ constexpr const char* kWalkRoute =
+     "20 sstep 15\n20 swait 5\n20 sfree\n20 goto 0 0 12.5 900\n20 swait 10\n20 sfree\n20 sbrowsed 900\n20 sstep 15\n20 swait 5\n20 sfree\n";
+ 
+@@ -55,6 +62,7 @@ ArchiveTheater::ArchiveTheater(Vfs& vfs, ModelCache& models, const ArchiveEntry&
+     } else if (entry.extra == "teaser") {
+         kind_ = Kind::Teaser;
+     } else {
++        // a hallway demo; "lit": with the flashlight on, as it is after the f060 pickup
+         kind_ = Kind::Hallway;
+     }
+ }
+@@ -137,13 +145,7 @@ Camera ArchiveTheater::ViewCamera() const {
+     if (!model_mode_) {
+         return game_->GetCamera();
+     }
+-    Camera camera;
+-    const glm::vec3 look(-std::sin(yaw_) * std::cos(pitch_), std::sin(pitch_), -std::cos(yaw_) * std::cos(pitch_));
+-    camera.position = target_ - look * distance_;
+-    camera.yaw = yaw_;
+-    camera.pitch = pitch_;
+-    camera.fov_y = glm::radians(40.0f);
+-    return camera;
++    return model_camera_;
+ }
+ 
+ void ArchiveTheater::CollectDraws(std::vector<DrawItem>& out) {
+@@ -162,15 +164,21 @@ void ArchiveTheater::CollectDraws(std::vector<DrawItem>& out) {
+     out.insert(out.end(), model_draws_.begin(), model_draws_.end());
+ }
+ 
++void ArchiveTheater::ApplyModelLighting(SceneLighting& lighting) const {
++    if (model_mode_) LightArchiveModel(lighting, ViewCamera(), model_home_, model_radius_, settings_.model_ev);
++}
++
+ void ArchiveTheater::Update(float dt, const InputState& input) {
+     if (!game_ || phase_ == Phase::Done) return;
+     ++frame_;
+     phase_time_ += dt;
++    // the player's subtitles in the player's language, as the menu has them now
+     game_->Options().subtitles = settings_.options.subtitles;
+     game_->Options().subtitle_language = settings_.options.subtitle_language;
+     game_->Options().brightness = settings_.options.brightness;
+     GameController& controller = game_->Controller();
+     if (browse_index_ > 0 && !prepared_ && controller.Step() >= 1) {
++        // after the boot's save step, which sets the floor and the puzzles of a new game
+         game_->PrepareTheaterLoop(browse_index_);
+         prepared_ = true;
+     }
+@@ -189,6 +197,7 @@ void ArchiveTheater::Update(float dt, const InputState& input) {
+             return;
+         }
+         if (kind_ == Kind::Model || kind_ == Kind::Room) {
++            // in play, after StartGame's fade in (OnPreGame)
+             const ScreenEffects& fx = game_->Effects();
+             const bool faded_in = !fx.IsFadeProcessing() && fx.FadeShown().a < 0.004f;
+             if (step == 15 && controller.RequestedStep() == 15 && faded_in && ++settle_ticks_ >= 10) {
+@@ -205,12 +214,14 @@ void ArchiveTheater::Update(float dt, const InputState& input) {
+             }
+         } else if (kind_ == Kind::Ending || kind_ == Kind::Teaser) {
+             if (step == 15 && controller.RequestedStep() == 15) {
++                // as the f160 exit door's demo does at its Finish on the ending floor (demoScriptGotoEnding): the ending loads
+                 game_->Floor().SetFloorLevel("ending");
+                 controller.ChangeGameStep("GotoEnding");
+                 phase_ = Phase::Playing;
+                 phase_time_ = 0.0;
+             }
+         } else if (script_ && script_->Idle() && game_->BrowseArrived() && step == 15 && !demos.ControlsPlayer()) {
++            // through the door and in the hallway, its entrance traps run (light set, doors, sound)
+             if (++settle_ticks_ >= 30) Present();
+         }
+         break;
+@@ -226,6 +237,7 @@ void ArchiveTheater::Update(float dt, const InputState& input) {
+             if (kind_ == Kind::Teaser && playing) {
+                 const double frame = demos.PlayTime(asset) * kDemoFps;
+                 if (frame < kTeaserFrame && !teaser_fast_ && frame > 0.0) {
++                    // the narration over black runs silent and fast; the street, the reveal and the credits play as they are
+                     teaser_fast_ = true;
+                     demos.time_scale = kTeaserRate;
+                     if (sound_) sound_->System().SetMasterVolume(0.0f);
+@@ -254,6 +266,9 @@ void ArchiveTheater::Update(float dt, const InputState& input) {
+     }
+ }
+ 
++// the place the level data plays the demo at: a ShDemoExec trap of the entry's floor (its demo center or its own transform, as
++// TrapSystem::ExecDemo sets it) and that trap's box as the player's place; else a script that plays it (demoScriptPlayDemo after
++// another demo, or gamePlayDemo on a message) with its demo center, and the place of the demo that leads to it
+ bool ArchiveTheater::FindPlacement(const std::string& demo, glm::mat4& transform, glm::vec3* viewpoint) {
+     bool found = false;
+     bool found_on_floor = false;
+@@ -318,6 +333,7 @@ bool ArchiveTheater::FindPlacement(const std::string& demo, glm::mat4& transform
+     return found;
+ }
+ 
++// the middle of what the demo moves (its models, or its place before they appear), eased so a swinging door turns the view slowly
+ void ArchiveTheater::UpdateAim(float dt) {
+     glm::vec3 sum(0.0f);
+     int count = 0;
+@@ -339,6 +355,7 @@ void ArchiveTheater::UpdateAim(float dt) {
+     } else {
+         look_target_ += (sum / static_cast<float>(count) - look_target_) * std::min(1.0f, dt * 3.0f);
+     }
++    // the session's own camera, so its handy light and its view turn together; a demo camera, when one shows, takes over
+     Camera demo_camera;
+     if (game_->Demos().CameraOverride(demo_camera)) {
+         game_->SetCameraOverride(std::nullopt);
+@@ -362,13 +379,16 @@ void ArchiveTheater::Present() {
+     DemoSystem& demos = game_->Demos();
+     Player& player = game_->GetPlayer();
+     if (kind_ == Kind::Kill) {
++        // Lisa's kill stands at the player as OchoLogic::Kill puts it
+         const float yaw = player.BodyFoxYaw();
+         demos.SetDemoTransform(demo, glm::angleAxis(yaw, glm::vec3(0.0f, 1.0f, 0.0f)), player.Feet());
+     } else {
+         if (kind_ == Kind::Room && !game_->Stages().IsActive("next")) {
++            // the hallway behind the start room's door, which the door's trap shows as the player walks up to it
+             game_->Stages().RequestActivate("next");
+         }
+         if (entry_.extra == "lit") {
++            // after the f060 pickup (gc_p00_030) in one sitting the flashlight is on
+             player.handy_light.enable = true;
+         }
+         glm::mat4 transform(1.0f);
+@@ -385,6 +405,7 @@ void ArchiveTheater::Present() {
+         }
+         aim_ = kind_ == Kind::Hallway;
+         if (has_view) {
++            // a demo without a camera of its own is seen from where its trap is walked into, looking at it
+             const glm::vec3 feet(viewpoint.x, player.Feet().y, viewpoint.z);
+             const glm::vec3 to(transform[3].x - feet.x, 0.0f, transform[3].z - feet.z);
+             const float yaw = glm::length(to) > 0.2f ? std::atan2(to.x, to.z) : player.BodyFoxYaw();
+@@ -397,11 +418,13 @@ void ArchiveTheater::Present() {
+     phase_time_ = 0.0;
+ }
+ 
++// The model at the start room's player start; the camera and museum lights turn around it.
+ void ArchiveTheater::StartModel() {
+     game_->Theater().traps = false;
+     game_->Theater().ocho = false;
+     model_mode_ = true;
+     const Player& player = game_->GetPlayer();
++    // a metre from the player start toward the door, under the light over the door
+     spot_yaw_ = player.BodyFoxYaw();
+     spot_ = player.Feet() + FoxForward(spot_yaw_) * kSpotAhead;
+     const glm::mat4 place = glm::translate(glm::mat4(1.0f), spot_) * glm::mat4_cast(glm::angleAxis(spot_yaw_, glm::vec3(0.0f, 1.0f, 0.0f)));
+@@ -419,6 +442,8 @@ void ArchiveTheater::StartModel() {
+             lo = g.mesh->bounds_min;
+             hi = g.mesh->bounds_max;
+         }
++        // standing on the floor at the spot, whatever the model's own origin (the fridge and the lamp hang from their tops); Lisa
++        // stands on her own origin, which her bind pose's bounds do not show
+         if (type != GimmickType::Ocho) {
+             const glm::vec3 center = (lo + hi) * 0.5f;
+             model_offset_ = glm::translate(glm::mat4(1.0f), glm::vec3(-center.x, -lo.y, -center.z));
+@@ -436,6 +461,7 @@ void ArchiveTheater::StartModel() {
+     } else if (const ModelEntry* model = models_.Get(std::string(entry_.asset))) {
+         lo = model->mesh->bounds_min;
+         hi = model->mesh->bounds_max;
++        // standing on the floor at the spot, whatever the file's own origin
+         const glm::vec3 center = (lo + hi) * 0.5f;
+         DrawItem item;
+         item.mesh = model->mesh.get();
+@@ -451,6 +477,7 @@ void ArchiveTheater::StartModel() {
+     const glm::vec3 extent = glm::max(hi - lo, glm::vec3(0.02f));
+     const float size = std::max({extent.x, extent.y, extent.z});
+     if (extent.y < kTableBelow) {
++        // Small objects stand at a table's height, as the radio and phone do in the hallway.
+         const glm::vec3 lift(0.0f, kTableHeight, 0.0f);
+         for (DrawItem& item : model_draws_) item.transform = glm::translate(glm::mat4(1.0f), lift) * item.transform;
+         if (gimmick_) model_offset_ = glm::translate(glm::mat4(1.0f), lift) * model_offset_;
+@@ -462,19 +489,30 @@ void ArchiveTheater::StartModel() {
+         }
+     }
+     target_ = spot_ + glm::vec3(0.0f, std::max(lo.y, 0.0f) + extent.y * 0.5f, 0.0f);
++    model_home_ = target_;
++    model_radius_ = size * 0.5f;
+     distance_ = std::clamp(size * 1.9f + 0.05f, 0.1f, 6.0f);
+     min_distance_ = std::max(0.08f, size * 0.6f);
++    // The model alone on black must not meter the empty background.
+     game_->Effects().ev_pinned = true;
+     game_->Effects().pinned_ev = settings_.model_ev;
+     max_distance_ = std::max(distance_ * 2.0f, 1.5f);
++    // in front of the model: looking back along its facing
+     const glm::vec3 facing = FoxForward(spot_yaw_);
+-    yaw_ = std::atan2(facing.x, facing.z);
++    yaw_ = ArchiveModelFrontYaw(entry_.id, std::atan2(facing.x, facing.z));
+     pitch_ = -0.12f;
++    const glm::vec3 look(-std::sin(yaw_) * std::cos(pitch_), std::sin(pitch_), -std::cos(yaw_) * std::cos(pitch_));
++    model_camera_.position = target_ - look * distance_;
++    model_camera_.yaw = yaw_;
++    model_camera_.pitch = pitch_;
++    model_camera_.fov_y = glm::radians(40.0f);
++    model_camera_origin_ = model_camera_.position;
+     phase_ = Phase::Model;
+ }
+ 
+ void ArchiveTheater::UpdateModel(float dt, const InputState& input) {
+     if (gimmick_) {
++        // the motion again from its start at its end (OchoDash and BagTalk hold their last frame in play), the model at the spot
+         const GimmickType type = static_cast<GimmickType>(gimmick_type_);
+         Gimmick& g = game_->Objects().GetGimmick(type);
+         const float length = game_->Demos().Gimmicks().MotionSeconds(g.motion);
+@@ -483,18 +521,13 @@ void ArchiveTheater::UpdateModel(float dt, const InputState& input) {
+         g.world = place * model_offset_;
+         if (type == GimmickType::Ocho) game_->Objects().SetOchoTransform(g.world);
+     }
+-    float turn = input.right_stick.x + input.left_stick.x;
+-    float tilt = input.right_stick.y;
+-    if (input.raw_held & kRawLeft) turn -= 1.0f;
+-    if (input.raw_held & kRawRight) turn += 1.0f;
+-    if (input.raw_held & kRawUp) tilt += 1.0f;
+-    if (input.raw_held & kRawDown) tilt -= 1.0f;
+-    float zoom = -input.left_stick.y;
+-    if (input.raw_held & kRawR2) zoom -= 1.0f;
+-    if (input.raw_held & kRawL2) zoom += 1.0f;
+-    yaw_ -= turn * 1.6f * dt;
+-    pitch_ = std::clamp(pitch_ - tilt * 1.2f * dt, -1.2f, 1.2f);
+-    distance_ = std::clamp(distance_ * (1.0f + zoom * 1.2f * dt), min_distance_, max_distance_);
++
++}
++
++void ArchiveTheater::UpdateModelCamera(float dt, const FreeCameraControls& input) {
++    if (!model_mode_ || phase_ != Phase::Model) return;
++    AdvanceFreeCamera(model_camera_, input, dt, settings_.options.invert_x, settings_.options.invert_y);
++    LimitFreeCameraRange(model_camera_, model_camera_origin_, 15.0f);
+ }
+ 
+ }
+diff --git a/src/game/archive_theater.h b/src/game/archive_theater.h
+index 715d157..84f9a79 100644
+--- a/src/game/archive_theater.h
++++ b/src/game/archive_theater.h
+@@ -9,8 +9,10 @@
+ 
+ #include "engine/platform/input.h"
+ #include "engine/render/camera.h"
++#include "engine/render/free_camera.h"
+ #include "engine/render/scene_renderer.h"
+ #include "game/save_data.h"
++#include "game/archive_model_camera.h"
+ 
+ namespace pt {
+ class Vfs;
+@@ -25,15 +27,30 @@ class InputScript;
+ struct ArchiveEntry;
+ struct Stage;
+ 
++// The Archive's theater (docs/gameplay.md 14.7): a cutscene or a model of the Archive shown in a game session of its own, a second
++// Game over the same loaded data, while the player's game stays paused behind the menu that opened it. Nothing of the player's
++// session is read or written: the theater's game has no save, its traps and Lisa's logic stop once its demo is placed, and it is
++// thrown away when the viewer ends.
++//
++// Cutscenes play as the game plays them, with their sound, subtitles, lights and the scripts that answer their messages: the
++// preface and the openings run the boot's own steps; a hallway demo enters its loop through the start room's door as a loop browser
++// pick does (Game::PrepareTheaterLoop, the walk of the loop browser's previews), then plays at the place the level data gives it (the
++// trap or script that starts it in play, its demo center locator) with the player in that trap when the demo has no camera; the
++// ending loads the ending as the f160 exit does. Models stand at the start room's player start in museum light, alone in
++// the picture: a gimmick in its own motion, any other model as its file holds it.
+ class ArchiveTheater {
+ public:
+     struct Settings {
++        // a sound system of its own (the player's is paused with the menu); with a device when the game has a window
+         bool sound = false;
+         bool open_device = false;
+         float volume = 1.0f;
++        // tests: --demo-rate
+         float demo_rate = 1.0f;
++        // the player's subtitle and language options
+         GameOptions options;
+-        float model_ev = -5.5f;
++        // The same held exposure for interactive inspection and thumbnail capture.
++        float model_ev = kArchiveModelEv;
+     };
+ 
+     ArchiveTheater(Vfs& vfs, ModelCache& models, const ArchiveEntry& entry, const Settings& settings);
+@@ -42,16 +59,22 @@ public:
+     ArchiveTheater& operator=(const ArchiveTheater&) = delete;
+ 
+     bool Start();
++    // one game tick; `input` is the player's (the model viewer turns with it)
+     void Update(float dt, const InputState& input);
++    void UpdateModelCamera(float dt, const FreeCameraControls& input);
+     bool Finished() const { return phase_ == Phase::Done; }
++    // the viewer is left (the menu's back)
+     void Stop();
+     Game& Sandbox() { return *game_; }
+     GameSound* Sound() { return sound_.get(); }
+     const ArchiveEntry& Entry() const { return entry_; }
++    // something is on screen; before that (the session loading) the picture is black
+     bool Showing() const;
+     bool ModelView() const { return model_mode_; }
+     Camera ViewCamera() const;
+     void CollectDraws(std::vector<DrawItem>& out);
++    // After the scene builder and VFX prepare their lighting; cutscenes retain their own lights.
++    void ApplyModelLighting(SceneLighting& lighting) const;
+ 
+ private:
+     enum class Kind { Model, Preface, Opening, Room, Hallway, Kill, Ending, Teaser };
+@@ -81,21 +104,28 @@ private:
+     bool demo_seen_ = false;
+     double phase_time_ = 0.0;
+     bool teaser_fast_ = false;
++    // a demo without a camera: the view turns to what it moves (UpdateAim)
+     bool aim_ = false;
+     bool aim_started_ = false;
+     glm::vec3 look_target_{0.0f};
++    // the model viewer
+     bool model_mode_ = false;
++    Camera model_camera_;
++    glm::vec3 model_camera_origin_{0.0f};
+     bool gimmick_ = false;
+     int gimmick_type_ = -1;
+     const void* model_mesh_ = nullptr;
+     std::vector<DrawItem> model_draws_;
+     glm::vec3 spot_{0.0f};
++    // a gimmick's offset from the spot: its bounds' foot on the floor
+     glm::mat4 model_offset_{1.0f};
+     float spot_yaw_ = 0.0f;
+     glm::vec3 target_{0.0f};
+     float yaw_ = 0.0f;
+     float pitch_ = -0.1f;
+     float distance_ = 2.5f;
++    glm::vec3 model_home_{0.0f};
++    float model_radius_ = 0.5f;
+     float min_distance_ = 0.5f;
+     float max_distance_ = 6.0f;
+ };
+diff --git a/src/game/demo_system.cpp b/src/game/demo_system.cpp
+index 41833d4..393198a 100644
+--- a/src/game/demo_system.cpp
++++ b/src/game/demo_system.cpp
+@@ -1878,7 +1878,7 @@ void DemoSystem::UpdatePlayer(PlayingDemo& demo) {
+     glm::vec3 position;
+     glm::quat rotation;
+     if (PlayerRootWorld(demo, position, rotation)) {
+-        game_.GetPlayer().Warp(position, FoxYawOf(rotation));
++        game_.GetPlayer().DemoWarp(position, FoxYawOf(rotation));
+     }
+ }
+ 
+@@ -1901,7 +1901,7 @@ void DemoSystem::ReleasePlayer(PlayingDemo& demo, const char* reason, double fun
+         placed = PlayerRootWorld(demo, position, rotation);
+     }
+     if (placed) {
+-        game_.GetPlayer().Warp(position, FoxYawOf(rotation));
++        game_.GetPlayer().DemoWarp(position, FoxYawOf(rotation));
+         LogInfo("demo: {} releases the player ({}) at frame {:.1f}: ({:.3f} {:.3f} {:.3f}) fox yaw {:.1f}", demo.demo_id, reason, demo.frame,
+                 position.x, position.y, position.z, glm::degrees(FoxYawOf(rotation)));
+     } else {
+@@ -1917,9 +1917,11 @@ void DemoSystem::HandCameraBack(PlayingDemo& demo) {
+     float yaw = 0.0f;
+     float pitch = 0.0f;
+     YawPitch(demo.camera_rotation, yaw, pitch);
+-    game_.GetPlayer().HandCameraBack(demo.camera_position, yaw, pitch);
+-    LogInfo("demo: {} hands the camera back at ({:.4f} {:.4f} {:.4f}): yaw {:.1f} pitch {:.1f}", demo.demo_id, demo.camera_position.x,
+-            demo.camera_position.y, demo.camera_position.z, glm::degrees(yaw), glm::degrees(pitch));
++    const bool lingers = demo.camera_linger > 0.0;
++    game_.GetPlayer().HandCameraBack(demo.camera_position, yaw, pitch, lingers);
++    LogInfo("demo: {} hands the camera back at ({:.4f} {:.4f} {:.4f}): yaw {:.1f} pitch {:.1f}{}", demo.demo_id, demo.camera_position.x,
++            demo.camera_position.y, demo.camera_position.z, glm::degrees(yaw), glm::degrees(pitch),
++            lingers ? ", its camera drawn to the end of the game frame, the eye anchored after this tick's step" : "");
+ }
+ 
+ void DemoSystem::Finish(PlayingDemo& demo, bool skipped) {
+diff --git a/src/game/floor_level.cpp b/src/game/floor_level.cpp
+index b9b6c20..fbe1e2a 100644
+--- a/src/game/floor_level.cpp
++++ b/src/game/floor_level.cpp
+@@ -218,7 +218,10 @@ void FloorLevel::RelocateGimmicks() {
+             objects.PlayGimmickMotion(GimmickType::CeilLamp, "CeilLampStrong", false);
+         } else if (floor == "f120") {
+             objects.PlayGimmickMotion(GimmickType::CeilLamp, "CeilLamp", true);
+-            objects.PlayGimmickMotion(GimmickType::Baby, "Baby", true);
++            // issue #43: on PS4 the fake crash loop's sink is empty. Played through, the original's ResetToLocators finds the
++            // baby's maze B locator first (the f110 stage is still in its list) and the record is hidden once that stage
++            // unloads; the port placed it in the new hallway. Kept off on f120 whatever the way in (the loop browser too)
++            objects.SetGimmickEnabled(GimmickType::Baby, false);
+         } else if (floor == "ending") {
+             for (GimmickType type : {GimmickType::Ocho, GimmickType::Baby, GimmickType::CeilLamp, GimmickType::Freezer, GimmickType::Bag}) {
+                 objects.SetGimmickEnabled(type, false);
+@@ -229,6 +232,24 @@ void FloorLevel::RelocateGimmicks() {
+             game_.SetFloorLighting(setup->light_row);
+         }
+     }
++    // a floor past a puzzle's own is only reached with the puzzle solved (f050's X mark, f090's hello, f110's peephole): a save or
++    // a loop browser pick whose cleared flags lag behind (a session resumed on f120 showed the final loop's photo without its X,
++    // Discord report 11 October) takes the solved state the floor implies
++    {
++        const bool past_xmark = floor == "f070" || floor == "f080" || floor == "f090" || floor == "f100" || floor == "f110" ||
++                                floor == "f120" || floor == "f160";
++        const bool past_hello = floor == "f100" || floor == "f110" || floor == "f120" || floor == "f160";
++        const bool past_peephole = floor == "f120" || floor == "f160";
++        bool forced = false;
++        for (const auto& [past, id] : {std::pair{past_xmark, NazoId::XMark}, std::pair{past_hello, NazoId::Hello}, std::pair{past_peephole, NazoId::Peephole}}) {
++            if (past && !nazo.IsCleared(id)) {
++                LogInfo("floor: {} implies {} solved; it was not", floor, NazoName(id));
++                nazo.ForceClear(id);
++                forced = true;
++            }
++        }
++        if (forced) nazo.CancelPendingClearSound();
++    }
+     nazo.ApplyVisuals(NazoId::Photo);
+     nazo.ApplyVisuals(NazoId::XMark);
+     nazo.ApplyVisuals(NazoId::Hello);
+diff --git a/src/game/game.cpp b/src/game/game.cpp
+index 3b35cd9..afe017d 100644
+--- a/src/game/game.cpp
++++ b/src/game/game.cpp
+@@ -25,7 +25,7 @@ namespace {
+ 
+ constexpr double kGameFrame = 1.0 / 30.0;
+ constexpr float kBrowseFadeSeconds = 0.5f;
+-constexpr double kStreetSceneryFrame = 5760.0;
++constexpr double kStreetSceneryFrame = 2900.0;
+ const glm::vec3 kStreetSpawn(-1.15f, 0.05f, 27.0f);
+ constexpr glm::vec2 kStreetMin(-19.5f, -12.5f);
+ constexpr glm::vec2 kStreetMax(13.5f, 190.0f);
+@@ -181,6 +181,7 @@ void Game::SpawnPlayer(Stage& stage) {
+ }
+ 
+ void Game::Update(float dt, const InputState& pad_input) {
++    if (!Paused()) sound_captions.Update(dt, GetCamera().position, GetCamera().Forward());
+     static const InputState kNoInput{};
+     const InputState& input = save_dialog_ ? kNoInput : pad_input;
+     if (loop_reload_pending_) {
+@@ -342,6 +343,34 @@ uint32_t Game::SurfaceMaterial(const glm::vec3& feet) const {
+             material = t.material;
+         }
+     }
++    if (material == 0) {
++        const glm::vec2 p(feet.x, feet.z);
++        float nearest = 0.15f;
++        float nearest_y = feet.y - 0.6f;
++        bool found = false;
++        for (const SurfaceTriangle& t : surfaces_) {
++            const glm::vec3 corners[3] = {t.a, t.b, t.c};
++            for (int e = 0; e < 3; ++e) {
++                const glm::vec3& from = corners[e];
++                const glm::vec3& to = corners[(e + 1) % 3];
++                const glm::vec2 a(from.x, from.z);
++                const glm::vec2 ab = glm::vec2(to.x, to.z) - a;
++                const float length2 = glm::dot(ab, ab);
++                const float k = length2 > 1e-10f ? std::clamp(glm::dot(p - a, ab) / length2, 0.0f, 1.0f) : 0.0f;
++                const float distance = glm::length(p - (a + ab * k));
++                const float y = from.y + (to.y - from.y) * k;
++                if (distance > nearest + 1e-4f || y <= feet.y - 0.6f || y >= feet.y + 0.4f) {
++                    continue;
++                }
++                if (!found || distance < nearest - 1e-4f || y > nearest_y) {
++                    nearest = std::min(distance, nearest);
++                    nearest_y = y;
++                    material = t.material;
++                    found = true;
++                }
++            }
++        }
++    }
+     if (material == 0 && street_walk_) {
+         material = 0x5F263606;
+     }
+@@ -1172,6 +1201,7 @@ void Game::ShowCaption(uint32_t message_id) {
+ }
+ 
+ void Game::ClearPendingSubtitles() {
++    sound_captions.Clear();
+     subtitle_requests_.clear();
+     effects_.caption_id = 0;
+     effects_.caption_time = 0.0f;
+@@ -1180,13 +1210,15 @@ void Game::ClearPendingSubtitles() {
+ 
+ bool Game::InViewNdc(const glm::vec3& position, float area) const {
+     const Camera camera = player_.MakeCamera();
+-    const glm::mat4 projection = glm::perspectiveRH_NO(camera.fov_y, 16.0f / 9.0f, camera.near_plane, 2000.0f);
+-    const glm::vec4 clip = projection * camera.View() * glm::vec4(position, 1.0f);
+-    if (clip.w == 0.0f) {
++    const glm::vec3 offset = position - camera.position;
++    const float depth = glm::dot(offset, camera.Forward());
++    if (!(depth > 0.0f && depth < camera.far_plane)) {
+         return false;
+     }
+-    const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+-    return ndc.z > -1.0f && ndc.x > -area && ndc.x < area && ndc.y > -area && ndc.y < area;
++    const float tan_half = std::tan(camera.fov_y * 0.5f);
++    const float ndc_y = glm::dot(offset, camera.Up()) / (depth * tan_half);
++    const float ndc_x = glm::dot(offset, camera.Right()) / (depth * tan_half * (16.0f / 9.0f));
++    return ndc_x > -area && ndc_x < area && ndc_y > -area && ndc_y < area;
+ }
+ 
+ void Game::SetMirrorViewportBit(int bit, bool on) {
+@@ -1703,6 +1735,17 @@ int Game::GamePlusTier() const {
+ #endif
+ }
+ 
++void Game::ReleaseUnusedAssets() {
++    if (tub_lisa_mesh_) {
++        stages_.ForEachStage([&](Stage& stage) {
++            std::erase_if(stage.draws, [&](const Stage::Draw& d) { return d.entity == nullptr && d.mesh == tub_lisa_mesh_; });
++        });
++        stages_.MarkVisualsDirty();
++        tub_lisa_mesh_ = nullptr;
++    }
++    models_.ReleaseUnused();
++}
++
+ void Game::EnableGamePlus() {
+     if (!game_plus_) {
+         LogInfo("game+: finished flag set (save tag)");
+@@ -1900,7 +1943,7 @@ void Game::PrepareTheaterLoop(int index) {
+     browse_arrived_ = index == 0;
+     floor_.SetFloorLevel(loop.previous);
+     floor_.ResetLoopCount();
+-    if (index >= 9) nazo_.ForceClear(NazoId::XMark);
++    if (index >= BrowseIndexOf("f070", 1)) nazo_.ForceClear(NazoId::XMark);
+     if (index >= 12) nazo_.ForceClear(NazoId::Hello);
+     if (index >= 14) nazo_.ForceClear(NazoId::Peephole);
+     nazo_.CancelPendingClearSound();
+@@ -1916,7 +1959,7 @@ bool Game::ApplyBrowseReload() {
+     nazo_.ResetAllStates();
+     floor_.SetFloorLevel(loop.previous);
+     floor_.ResetLoopCount();
+-    if (browse_loop_ >= 9) nazo_.ForceClear(NazoId::XMark);
++    if (browse_loop_ >= BrowseIndexOf("f070", 1)) nazo_.ForceClear(NazoId::XMark);
+     if (browse_loop_ >= 12) nazo_.ForceClear(NazoId::Hello);
+     if (browse_loop_ >= 14) nazo_.ForceClear(NazoId::Peephole);
+     nazo_.CancelPendingClearSound();
+@@ -1942,6 +1985,7 @@ void Game::OnBrowseFloorEntered() {
+     const auto& loop = kBrowseLoops[browse_loop_];
+     floor_.SetFloorLevel(loop.floor);
+     floor_.SetLoopCount(loop.pass);
++    nazo_.DeactivateUnset();
+     browse_waiting_entry_ = false;
+     browse_arrived_ = true;
+     if (loop.floor == "f160") {
+diff --git a/src/game/game.h b/src/game/game.h
+index 60ec9b4..b2a9b3b 100644
+--- a/src/game/game.h
++++ b/src/game/game.h
+@@ -32,6 +32,7 @@
+ #include "game/player.h"
+ #include "game/save_data.h"
+ #include "game/screen_effects.h"
++#include "game/sound_captions.h"
+ #include "game/game_plus_arm.h"
+ #include "game/speedrun.h"
+ #include "game/script_host.h"
+@@ -195,6 +196,7 @@ public:
+     MessageSystem& Messages() { return messages_; }
+     TrapSystem& Traps() { return traps_; }
+     DemoSystem& Demos() { return demos_; }
++    SoundCaptions sound_captions;
+     ScreenEffects& Effects() { return effects_; }
+     ScriptHost& Scripts() { return scripts_; }
+     ModLua* ModScripts() { return mod_scripts_.get(); }
+@@ -317,6 +319,7 @@ public:
+     void NoteGameFinished();
+     void OnFloorReached(std::string_view floor, int pass);
+     void EnableGamePlus();
++    void ReleaseUnusedAssets();
+     bool GamePlus() const { return game_plus_; }
+     uint32_t Finishes() const { return finishes_; }
+     int GamePlusTier() const;
+diff --git a/src/game/game_controller.cpp b/src/game/game_controller.cpp
+index bb46cd6..4ca9727 100644
+--- a/src/game/game_controller.cpp
++++ b/src/game/game_controller.cpp
+@@ -68,6 +68,7 @@ void GameController::FinishEnding() {
+     if (current_ == 28 && !game_.BrowseSaveSuppressed()) {
+         game_.NoteGameFinished();
+         game_.EnableGamePlus();
++        game_.RequestSave();
+     }
+     if (current_ == 28) {
+         game_.StartPortCredits();
+@@ -337,6 +338,7 @@ void GameController::RunStep(int step) {
+         SetStep(25);
+         return;
+     case 25:
++        g.ReleaseUnusedAssets();
+         g.Scripts().CallStateFunction("OnLoadEnding");
+         SetStep(26);
+         return;
+diff --git a/src/game/game_objects.cpp b/src/game/game_objects.cpp
+index 3bc9745..cf369f9 100644
+--- a/src/game/game_objects.cpp
++++ b/src/game/game_objects.cpp
+@@ -153,6 +153,10 @@ void OchoLogic::BuildSpawns() {
+ 
+ void OchoLogic::Sense(float dt) {
+     const Player& player = game_.GetPlayer();
++    // 0x1287F80 reads the player service's position (+0x10, vfunc +0x18) and rotation (+0x40, vfunc +0x28), which 0x9406C0
++    // builds from the character's transform record: the body yaw that follows the camera, not the camera yaw it publishes at
++    // +0x54. The block is double buffered (Player::PublishedFeet), so the readers get the previous original frame's: it changes
++    // once per frame, and the Ocho update after the player's publish still sees the frame before
+     player_pos_ = player.PublishedFeet();
+     player_yaw_ = player.PublishedBodyFoxYaw();
+     player_forward_ = glm::vec3(std::sin(player_yaw_), 0.0f, std::cos(player_yaw_));
+@@ -165,6 +169,9 @@ void OchoLogic::Sense(float dt) {
+     facing_ = std::abs(Wrap(FoxYawOf(d) - player_yaw_));
+ }
+ 
++// The body update (ShGimmick vtable+0x50, 0x954270) composes the RIG_ROOT delta onto the node after the logic
++// (vtable+0x48, 0x954170) has run, in every state and while hidden (0x12571B0 only masks drawing); only a
++// disabled gimmick (0x1257070 sets the entry's bit 1) skips it. See docs/formats/motion.md.
+ void OchoLogic::ApplyRootMotion(const glm::vec3& translation, const glm::quat& rotation) {
+     world_ = world_ * glm::translate(glm::mat4(1.0f), translation) * glm::mat4_cast(rotation);
+     game_.Objects().SetOchoTransform(world_);
+@@ -179,6 +186,9 @@ void OchoLogic::Show(bool visible) {
+     game_.Objects().ShowOcho(visible);
+ }
+ 
++// Appear (0x1289830) and the KillChase kill (0x12873F0) pick the views by the spawn's variant flag (spawn +0x3C):
++// 0 hides the body in view 1 and shows it in view 0, 1 hides it in view 0 and shows it in view 1, so spawn 2, the
++// bathroom point, shows Lisa in the mirror capture only (view index 1 of 0x959070, +0x51C of the view)
+ void OchoLogic::SelectSpawnViews() {
+     game_.Objects().GetGimmick(GimmickType::Ocho).hidden_views = spawns_[spawn_].variant ? 1u : 2u;
+ }
+@@ -219,6 +229,7 @@ void OchoLogic::ResetState() {
+     }
+ }
+ 
++// 0x12875F0, once when the gimmick object is created at boot; the port runs it again for a new session (Game::ResetSessionState)
+ void OchoLogic::Setup() {
+     ResetState();
+     has_killed_ = false;
+@@ -325,6 +336,10 @@ void OchoLogic::UpdateWarp() {
+         if (appear_request_) {
+             Appear();
+             appear_request_ = false;
++            // the distance and facing were sensed at the frame's start, with her at the spot she was hidden at (the last spawn,
++            // often the one beside the phone table): tested against those, she dashed the moment she appeared 8 m away, the
++            // player facing the hidden spot within its 4 m. The test takes the spawn she now stands at
++            Sense(0.0f);
+         }
+         if (Detect()) {
+             LogicControl(4);
+@@ -336,7 +351,7 @@ void OchoLogic::UpdateWarp() {
+             wait_ = static_cast<float>(Random() % 50) + 40.0f;
+             visible_ = false;
+             Show(false);
+-            game_.PostSoundId(kHeraldStop);
++            // The timed reveal is over, but its 65-second herald bed should finish on its own.
+             StopVoice();
+         }
+     }
+@@ -347,6 +362,8 @@ void OchoLogic::UpdateChase() {
+     PlaceAt(position, player_rotation_);
+     const Player& player = game_.GetPlayer();
+     if (player.Walking()) {
++        // 0x12888D0: her steps and breath play on her slot of the gimmick sound control, which follows her while the steps
++        // play (+0xC0 position, +0x78 on both handles), so they keep 3 m behind the player instead of where they started
+         if (!game_.IsSoundPlaying(steps_sound_)) {
+             if (timer_b_ > 0.5f) {
+                 steps_sound_ = game_.PostSoundIdOnOcho(kStepsPlay, position);
+@@ -372,7 +389,11 @@ void OchoLogic::UpdateChase() {
+ }
+ 
+ bool OchoLogic::UpdateLookBack() {
++    // 0x1289070: one sample per update, before the mean; the update runs once per game frame (OchoLogic::Update)
+     ring_[ring_count_++ % ring_.size()] = player_yaw_;
++    // The eboot takes the plain mean of the raw samples (yaw in -pi..pi) and wraps yaw - mean. Facing +-pi (down the hallway toward
++    // the start room) a still player whose yaw flips between +pi and -pi gets a mean near 0 and a deviation near pi: an arm, then
++    // the kill on a slight mouse movement. Players asked to keep the original's behaviour, so the port takes the same plain mean.
+     float sum = 0.0f;
+     for (float v : ring_) {
+         sum += v;
+@@ -400,6 +421,8 @@ bool OchoLogic::UpdateLookBack() {
+     return false;
+ }
+ 
++// the dash step grows by 1.2 * dt and is moved whole once per game frame; the port spreads the frame's move over its two
++// ticks (half now, half in the next tick) so she does not jump at 30 Hz, and ends each frame where the eboot puts her
+ void OchoLogic::UpdateDash(float frame_dt) {
+     dash_step_ += 1.2f * frame_dt;
+     const glm::vec3 p = glm::vec3(world_[3]) + dash_rest_;
+@@ -420,6 +443,8 @@ void OchoLogic::Kill() {
+     has_killed_ = true;
+     game_.Floor().SetLisaKilled(true);
+     game_.Floor().SetPending(8);
++    // placed with the player transform the Ocho reads (Sense): lisa_kill's demo camera stays 27.9 degrees from the port's when the
++    // demo stood at the camera yaw, from 3860 to the game over (the camera on the floor, heights and pitch the same)
+     game_.Demos().SetDemoTransform("gc_p07_030", player_rotation_, player_pos_);
+     game_.Demos().Play("gc_p07_030");
+     LogInfo("ocho: kill");
+@@ -432,6 +457,8 @@ void OchoLogic::Update(float dt) {
+         dash_rest_ = glm::vec3(0.0f);
+         return;
+     }
++    // the Ocho component's update (0x12873F0) runs once per game frame with the frame delta: its timers, the look-back ring,
++    // the dash step and the chase placement all go by frames
+     frame_dt_ += dt;
+     if (!game_.GameFrameTick()) {
+         if (state_ == 4 && dash_rest_ != glm::vec3(0.0f)) {
+@@ -483,6 +510,10 @@ uint32_t GameObjects::Random() {
+     return rng_;
+ }
+ 
++// A new session's records: the session state goes back to what the records hold before the first floor, while what
++// ResolveModels read from the parts at boot (the model, its mesh in the model cache, which never drops a model, and the
++// parts' invisibleMeshNames) stays. Dropping the mesh here left Baby, CeilLamp, Freezer, Bag and Ocho undrawn after every
++// loop browser pick and progress reset until the program restarted.
+ void GameObjects::Reset() {
+     for (size_t i = 0; i < gimmicks_.size(); ++i) {
+         Gimmick& g = gimmicks_[i];
+@@ -661,6 +692,10 @@ bool GameObjects::GimmickCommand(Gimmick& gimmick, const GameCommand& command) {
+         return true;
+     }
+     if (command.id == "CallSound") {
++        // 0x954E60: with a connect point the record keeps its name (record +0x98) and posts on the ShGimmick sound control's
++        // slot at its transform; UpdateInstance (0x954270) then moves the slot to that connect point every update while the
++        // sound plays (body vfunc +0x2B8, the body's world matrix when the point is missing), so the f080 fridge's baby cry
++        // loop at CNP_FRZ_INNER swings with the fridge
+         const std::string cnp = command.String("cnp").value_or("");
+         if (!cnp.empty()) {
+             gimmick.sound_cnp = cnp;
+@@ -674,6 +709,7 @@ bool GameObjects::GimmickCommand(Gimmick& gimmick, const GameCommand& command) {
+         return true;
+     }
+     if (command.id == "PostSoundEvent") {
++        // 0x954E60: on the sound control's slot, which 0x954270 keeps at the record's connect point or body as above
+         const glm::vec3 at = SoundPosition(gimmick);
+         const std::string sound = command.String("soundId").value_or("");
+         LogInfo("sound: {} at ({:.2f} {:.2f} {:.2f}) on {}", sound, at.x, at.y, at.z, gimmick.name);
+@@ -726,6 +762,8 @@ void GameObjects::SetGimmickEnabled(GimmickType type, bool enabled) {
+     }
+     g.shown = enabled;
+     g.enabled = enabled;
++    // 0x1253590: disabling also stops the record's own sounds (sound control +0x08, the CallSound and PostSoundEvent handle), such as
++    // the fridge's baby cry loop when f100 switches the Freezer off, and the bag's talk (the motion event's dialogue)
+     if (!enabled) {
+         game_.Demos().Gimmicks().StopSounds(type);
+     }
+@@ -740,6 +778,9 @@ void GameObjects::SetGimmickEnabled(GimmickType type, bool enabled) {
+     g.hidden_views = 0;
+ }
+ 
++// 0x1253990 (record PlayMotion, from the native PlayMotion command 0x954B10, which Lua and Ocho's LogicControl 0x1287040 send,
++// the return to idle in 0x954270 and the bag's talk 0x9545C0): body +0x150 plays the key, then the sound control's slot 0
++// position becomes the body's position (body +0x98 gives its world matrix, interface +0xC0 0x95DF30 stores the translation)
+ void GameObjects::MotionStarted(const Gimmick& g) {
+     dialogue_position_ = glm::vec3(g.world[3]);
+ }
+@@ -802,6 +843,9 @@ void GameObjects::RelocateGimmicks(StageManager& stages) {
+     for (Gimmick& g : gimmicks_) {
+         g.placed = false;
+     }
++    // The first locator found wins, so check "next" first: during a door transition the incoming hallway
++    // already carries the locator while the player still stands in "current"; "current" is the fallback
++    // once the old copy unloads.
+     for (const char* label : {"next", "current"}) {
+         Stage* stage = stages.Find(label);
+         if (!stage) {
+@@ -845,6 +889,8 @@ void GameObjects::HideRecordsWithoutLocator() {
+             }
+         }
+     }, false);
++    // 0x953FE0 (flag 0x40 of RemoveLocators): body hide (+0xA8) and deactivate (+0x58), so the record's motion and its events stop
++    // until 0x953A80 activates it again (StartGame, NextFloor)
+     for (Gimmick& g : gimmicks_) {
+         if (!found[static_cast<size_t>(g.type)]) {
+             if (g.active) {
+@@ -863,6 +909,7 @@ void GameObjects::ResetToLocators() {
+         if (!g.enabled) {
+             continue;
+         }
++        // 0x953A80: an enabled record with a locator gets its body activated (+0x50) and, unless it is Ocho, shown at the locator
+         if (g.placed) {
+             g.active = true;
+         }
+@@ -872,6 +919,8 @@ void GameObjects::ResetToLocators() {
+         if (g.motion.empty() && g.type != GimmickType::Bag) {
+             g.motion = g.name;
+         }
++        // 0x953F7D: the sound control's slot 0 takes the locator transform of every record placed, so the last one in record
++        // order holds it (Ocho's locator too)
+         if (g.placed) {
+             dialogue_position_ = glm::vec3(g.locator[3]);
+             const glm::vec3 z(g.locator[2]);
+@@ -887,6 +936,9 @@ void GameObjects::UpdateFreezer(Gimmick& g, float dt) {
+     }
+     g.freezer_timer += dt;
+     const Player& player = game_.GetPlayer();
++    // The port's camera pitch is positive upwards; the native X rotation uses
++    // the opposite sign. Preserve the native 38-degree look-up threshold. 0x1253370 reads the player service: the pitch and
++    // the position the player published in the previous frame
+     if (g.freezer_timer >= 0.4f && g.freezer_timer <= 0.7f && player.PublishedPitch() >= 0.6632251f) {
+         glm::vec3 open(g.world[3]);
+         game_.Demos().Gimmicks().ConnectPointWorld(GimmickType::Freezer, "CNP_FRZ_OPEN", open);
+@@ -904,6 +956,8 @@ void GameObjects::UpdateFreezer(Gimmick& g, float dt) {
+     }
+ }
+ 
++// 0x9545C0: the record is projected only while Zoom is held and not locked (the pad test of the armed nazo actions,
++// ~pad+0x28 & held & 1), so Lisa's speed-up and the bag's talk both need the zoom
+ void GameObjects::UpdateInView(Gimmick& g, float dt) {
+     if (!g.enabled) {
+         return;
+@@ -915,6 +969,8 @@ void GameObjects::UpdateInView(Gimmick& g, float dt) {
+         g.anim_rate += target <= g.anim_rate ? -3.0f * dt : 3.0f * dt;
+         g.anim_rate = std::clamp(g.anim_rate, 1.0f, target);
+     } else if (g.type == GimmickType::Bag) {
++        // BagTalk (interpolation 8, no return to idle) only while its motion layer holds no request: the bag talks once
++        // per session, after the first kill by Lisa
+         if (in_view && game_.Floor().LisaKilled() && !g.motion_requested) {
+             LogInfo("gimmick: Bag talks (zoom after Lisa's kill)");
+             PlayGimmickMotion(GimmickType::Bag, "BagTalk", false);
+@@ -927,6 +983,8 @@ void GameObjects::UpdateInView(Gimmick& g, float dt) {
+ 
+ void GameObjects::Update(float dt) {
+     for (Gimmick& g : gimmicks_) {
++        // the body update phases (0x95E880, 0x95E8E0, 0x95E940, 0x95E9A0, 0x95EAB0) run only when the model flags +0x9C & 3 == 1:
++        // components active and not suspended by SetEnabled(false) (+0x68)
+         if (!g.motion.empty() && g.active && g.enabled) {
+             g.motion_time += dt * g.anim_rate;
+             const float length = game_.Demos().Gimmicks().MotionSeconds(g.motion);
+@@ -937,6 +995,7 @@ void GameObjects::Update(float dt) {
+                     g.motion_time = 0.0f;
+                     MotionStarted(g);
+                 } else if (length > 0.0f && !game_.Demos().Gimmicks().MotionLoops(g.motion)) {
++                    // 0xAA7580: a clip without the loop bit stops at its end and holds the last frame (BagTalk, OchoDash)
+                     g.motion_time = length;
+                 }
+             }
+@@ -944,6 +1003,7 @@ void GameObjects::Update(float dt) {
+         if (g.type == GimmickType::Ocho || g.type == GimmickType::Bag) {
+             UpdateInView(g, dt);
+         }
++        // 0x954270: while anything plays on the record's sound control slot, the slot follows the connect point
+         if (!g.sound_handles.empty() && game_.Audio()) {
+             std::erase_if(g.sound_handles, [&](uint32_t id) { return !game_.Audio()->IsPlaying(id); });
+             if (!g.sound_handles.empty()) {
+@@ -953,17 +1013,20 @@ void GameObjects::Update(float dt) {
+         if (g.type == GimmickType::Freezer) {
+             UpdateFreezer(g, dt);
+         }
++        // the Archive's models (archive.h): a gimmick drawn in play opens its entries
+         const uint32_t bit = 1u << static_cast<uint32_t>(g.type);
+         if (!(archive_noted_ & bit) && g.enabled && g.shown && g.mesh && (g.type == GimmickType::Ocho || g.placed) && g.hidden_views == 0) {
+             archive_noted_ |= bit;
+             game_.NoteArchive("gimmick:" + g.name);
+         }
+     }
++    // the Archive's theater (archive_theater.h) holds Lisa still: her logic would chase and kill its session's player
+     if (!game_.Config().theater || game_.Theater().ocho) {
+         ocho_.Update(dt);
+     }
+     game_.Demos().Gimmicks().Update(dt);
+     UpdateOchoRootMotion();
++    // PT_GIMMICK_TRACE: a line whenever a record's draw flags change, to follow a record that stops drawing across resets
+     static const bool trace = std::getenv("PT_GIMMICK_TRACE") != nullptr;
+     if (trace) {
+         static std::array<std::string, static_cast<size_t>(GimmickType::Count)> last;
+@@ -999,6 +1062,8 @@ void GameObjects::UpdateOchoRootMotion() {
+     glm::quat end_q(1.0f, 0.0f, 0.0f, 0.0f);
+     const bool seam = wrapped && gimmick_anim.RigRootLoop(GimmickType::Ocho, start_t, start_q, end_t, end_q);
+     if (continued && g.enabled && (!wrapped || seam)) {
++        // 0xAA2760: rotation delta conj(prev) * now, translation delta rotated into the previous root frame; across
++        // the loop seam 0xAD4A90 and 0xAD5E70 carry the previous root over it: (end - prev) + (now - start)
+         glm::vec3 step = translation - ocho_root_translation_;
+         glm::quat turn = glm::conjugate(ocho_root_rotation_) * rotation;
+         if (seam) {
+diff --git a/src/game/game_sound.cpp b/src/game/game_sound.cpp
+index 7769606..05c9c76 100644
+--- a/src/game/game_sound.cpp
++++ b/src/game/game_sound.cpp
+@@ -133,6 +133,9 @@ uint32_t GameSound::PostEvent(std::string_view name, const glm::vec3* position)
+         return 0;
+     }
+     NoteArchiveEvent(name);
++    for (const auto& rule : SoundCaptions::Rules()) if (rule.name && name == rule.name) {
++        game_.sound_captions.Post(rule.event, position ? std::optional<glm::vec3>(*position) : std::nullopt); break;
++    }
+     return system_.PostEvent(name, position ? OneShotObject(*position) : 0);
+ }
+ 
+@@ -146,6 +149,7 @@ uint32_t GameSound::PostEventId(uint32_t id, const glm::vec3* position) {
+     if (!ready_) {
+         return 0;
+     }
++    game_.sound_captions.Post(id, position ? std::optional<glm::vec3>(*position) : std::nullopt);
+     return system_.PostEventId(id, position ? OneShotObject(*position) : 0);
+ }
+ 
+@@ -153,6 +157,9 @@ uint32_t GameSound::PostEventMedia(std::string_view name, std::vector<uint32_t>
+     if (!ready_) {
+         return 0;
+     }
++    for (const auto& rule : SoundCaptions::Rules()) if (rule.name && name == rule.name) {
++        game_.sound_captions.Post(rule.event, position ? std::optional<glm::vec3>(*position) : std::nullopt); break;
++    }
+     return system_.PostEventMedia(name, std::move(media_ids), position ? OneShotObject(*position) : 0);
+ }
+ 
+@@ -161,6 +168,9 @@ uint32_t GameSound::PostRecordEvent(int record, std::string_view name, const glm
+         return ready_ ? PostEvent(name, &position) : 0;
+     }
+     MoveRecordSound(record, position);
++    for (const auto& rule : SoundCaptions::Rules()) if (rule.name && name == rule.name) {
++        game_.sound_captions.Post(rule.event, position); break;
++    }
+     return system_.PostEvent(name, kRecordSoundBase + record);
+ }
+ 
+@@ -169,6 +179,7 @@ uint32_t GameSound::PostRecordEventId(int record, uint32_t id, const glm::vec3&
+         return ready_ ? PostEventId(id, &position) : 0;
+     }
+     MoveRecordSound(record, position);
++    game_.sound_captions.Post(id, position);
+     return system_.PostEventId(id, kRecordSoundBase + record);
+ }
+ 
+diff --git a/src/game/museum_transcripts.cpp b/src/game/museum_transcripts.cpp
+new file mode 100644
+index 0000000..ea77bed
+--- /dev/null
++++ b/src/game/museum_transcripts.cpp
+@@ -0,0 +1,70 @@
++#include "game/museum_transcripts.h"
++
++namespace pt::game {
++namespace {
++
++constexpr const char* kNews = "tria1000_101010";
++constexpr const char* kMan = "tria1000_1n1010";
++constexpr MuseumLine kBroadcastAgain[] = {
++    {0.0f, kNews, 0},   {4.3f, kNews, 1},   {9.7f, kNews, 2},   {15.3f, kNews, 3},  {21.4f, kMan, 0},   {24.9f, kNews, 4},
++    {29.1f, kMan, 1},   {30.7f, kNews, 5},  {35.1f, kNews, 6},  {43.3f, kNews, 7},  {47.2f, kNews, 8},  {49.9f, kMan, 2},
++    {53.0f, kNews, 9},  {58.8f, kNews, 10}, {61.3f, kMan, 3},   {63.2f, kMan, 4},   {66.5f, kNews, 11}, {70.1f, kNews, 12},
++    {74.0f, kNews, 13}, {80.4f, kNews, 14}, {83.9f, kNews, 15}, {88.3f, kMan, 5},   {92.0f, kNews, 16},
++};
++
++constexpr const char* kRiddle = "tria1000_151010";
++constexpr MuseumLine kRiddle1[] = {
++    {1.0f, {}, -1, "museum_riddle_listen"},
++    {5.3f, {}, -1, "museum_riddle_message"},
++    {12.4f, {}, -1, "museum_riddle_sit_tight"},
++    {15.4f, kRiddle, 0},
++    {17.0f, kRiddle, 1},
++    {18.8f, kRiddle, 2},
++};
++
++constexpr MuseumLine kPeephole[] = {
++    {0.0f, {}, -1, "museum_peephole_message"},
++    {6.87f, kRiddle, 0},
++    {8.83f, kRiddle, 1},
++    {11.34f, kRiddle, 2},
++    {21.13f, kRiddle, 3},
++    {23.21f, kRiddle, 4},
++};
++
++constexpr MuseumLine kSermon[] = {
++    {0.0f, {}, -1, "museum_sermon_01", "Slut dina ögon."},
++    {9.6f, {}, -1, "museum_sermon_02", "Låt dina öron lyssna till radion."},
++    {13.5f, {}, -1, "museum_sermon_03", "Hör du min röst?"},
++    {15.0f, {}, -1, "museum_sermon_04", "Kan du höra din egen själs skrik?"},
++    {18.9f, {}, -1, "museum_sermon_05", "Låt oss välja: min röst som förtäljer framtiden,"},
++    {23.7f, {}, -1, "museum_sermon_06", "eller dina plågade tankar?"},
++    {27.5f, {}, -1, "museum_sermon_07", "Nå? Vad väljer du?"},
++    {31.0f, {}, -1, "museum_sermon_08", "Du kan välja."},
++    {32.9f, {}, -1, "museum_sermon_09", "Ditt liv. Din framtid!"},
++    {37.2f, {}, -1, "museum_sermon_10", "Klok som du är, så kanske du redan upptäckt det."},
++    {41.3f, {}, -1, "museum_sermon_11", "Ja, radiodramat från 75 år sedan var sanning."},
++    {47.4f, {}, -1, "museum_sermon_12", "De är här, på vår jord."},
++    {51.2f, {}, -1, "museum_sermon_13", "Och de övervakar och ser allt."},
++    {54.9f, {}, -1, "museum_sermon_14", "Lita ej på nyheterna."},
++    {57.3f, {}, -1, "museum_sermon_15", "Lita ej på polisen."},
++    {60.0f, {}, -1, "museum_sermon_16", "De är redan kontrollerade av dem."},
++    {63.4f, {}, -1, "museum_sermon_17", "Så har det varit i 75 år nu."},
++    {67.0f, {}, -1, "museum_sermon_18", "Endast vår mästare kan hålla dem."},
++    {70.4f, {}, -1, "museum_sermon_19", "Du har en rätt. En rätt att bli en av oss."},
++    {74.9f, {}, -1, "museum_sermon_20", "Så välkommen till vår värld."},
++    {78.6f, {}, -1, "museum_sermon_21", "Mycket snart öppnas portarna till en ny dimension."},
++    {82.0f, {}, -1, {}, "204863"},
++    {85.6f, {}, -1, {}, "204863"},
++};
++
++}
++
++std::span<const MuseumLine> MuseumTranscript(std::string_view entry_id) {
++    if (entry_id == "radio_news2") return kBroadcastAgain;
++    if (entry_id == "riddle_1") return kRiddle1;
++    if (entry_id == "peephole_voice") return kPeephole;
++    if (entry_id == "sermon") return kSermon;
++    return {};
++}
++
++}
+diff --git a/src/game/museum_transcripts.h b/src/game/museum_transcripts.h
+new file mode 100644
+index 0000000..1985d17
+--- /dev/null
++++ b/src/game/museum_transcripts.h
+@@ -0,0 +1,18 @@
++#pragma once
++
++#include <span>
++#include <string_view>
++
++namespace pt::game {
++
++struct MuseumLine {
++    float start = 0.0f;
++    std::string_view subtitle;
++    int subtitle_line = -1;
++    std::string_view key;
++    std::string_view original;
++};
++
++std::span<const MuseumLine> MuseumTranscript(std::string_view entry_id);
++
++}
+diff --git a/src/game/nazo.cpp b/src/game/nazo.cpp
+index a7953f8..a5202b6 100644
+--- a/src/game/nazo.cpp
++++ b/src/game/nazo.cpp
+@@ -70,6 +70,20 @@ void NazoManager::RegisterStage(Stage& stage) {
+             LogInfo("nazo: NazoManageData of stage {} ({}) registered", stage.id, stage.label);
+         }
+     }
++    // A hallway data set can register after floor relocation (or a save restore); reapply its persistent picture states then.
++    const uint32_t xmark = word_[Index(NazoId::XMark)];
++    if (xmark != 0) {
++        ApplyVisuals(NazoId::XMark);
++        LogInfo("nazo: XMark state {:#x} applied to the registered stage {}", xmark, stage.id);
++    }
++    const uint32_t photo = word_[Index(NazoId::Photo)];
++    if (photo != 0) {
++        ApplyVisuals(NazoId::Photo);
++        LogInfo("nazo: Photo state {:#x} applied to the registered stage {}", photo, stage.id);
++    }
++    // A hallway copy whose data sets are parsed on a worker can register after the floor change already set the Hello state
++    // (prepared on f070/f080, active on f090, force-cleared on f100). Its letters then kept the data's defaults and the wall
++    // stayed empty for that pass. The copy takes the state the other copies already show.
+     const uint32_t hello = word_[Index(NazoId::Hello)];
+     const bool hello_floor = game_.Floor().IsCurrentFloorName("f070") || game_.Floor().IsCurrentFloorName("f080") ||
+                              game_.Floor().IsCurrentFloorName("f090") || game_.Floor().IsCurrentFloorName("f100");
+@@ -100,6 +114,7 @@ void NazoManager::RestoreCompletedPeephole(Stage& stage) {
+         return;
+     }
+     /* Load order: the save restores the word before maze B exists, so its scene effects are applied here, once the maze's message scripts have registered. */
++    // Save loading restores the word before maze B exists. Restore its scene effects after its message scripts register.
+     ApplyVisuals(NazoId::Peephole);
+     game_.SendControllerMessage("f110_GoNextFloor");
+     LogInfo("nazo: restored completed peephole in stage {} ({})", stage.id, stage.label);
+@@ -132,6 +147,24 @@ void NazoManager::SetAssetEnable(std::string_view name, bool on) {
+     }
+ }
+ 
++bool NazoManager::PeepholeTransform(glm::mat4& out) const {
++    auto it = assets_.find("Peephole");
++    if (it == assets_.end()) {
++        return false;
++    }
++    for (const AssetRef& ref : it->second) {
++        Stage* stage = game_.Stages().FindById(ref.stage_id);
++        if (!stage || stage->label != "current") {
++            continue;
++        }
++        if (const StageData* file = stage->FileOf(ref.entity)) {
++            out = stage->ToWorld(file->file->WorldTransform(*ref.entity));
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool NazoManager::AssetPosition(std::string_view name, glm::vec3& out) const {
+     auto it = assets_.find(name);
+     if (it == assets_.end()) {
+@@ -250,6 +283,15 @@ std::string NazoManager::DescribeSession() const {
+     return text;
+ }
+ 
++void NazoManager::DeactivateUnset() {
++    LogInfo("nazo: unset puzzles deactivated as a boot leaves them");
++    for (int i = 0; i < kCount; ++i) {
++        if (word_[i] == 0) {
++            Deactivate(static_cast<NazoId>(i));
++        }
++    }
++}
++
+ void NazoManager::ResetAllStates() {
+     for (int i = 0; i < kCount; ++i) {
+         ResetState(static_cast<NazoId>(i));
+@@ -403,6 +445,12 @@ void NazoManager::SetCondition(std::string_view c, const glm::vec3& target) {
+             game_.ShowCaption(kCaptionXMark);
+         }
+     } else if (c == "Hello") {
++        {
++            const glm::vec3 feet = game_.GetPlayer().Feet();
++            const glm::vec3 eye = game_.GetCamera().position;
++            LogInfo("nazo: Hello condition (active {}, word {:#x}) feet ({:.2f} {:.2f} {:.2f}) camera ({:.2f} {:.2f} {:.2f}) target ({:.2f} {:.2f} {:.2f})",
++                    IsActive(NazoId::Hello), w[1], feet.x, feet.y, feet.z, eye.x, eye.y, eye.z, target.x, target.y, target.z);
++        }
+         if (IsActive(NazoId::Hello)) {
+             HelloStep();
+         }
+@@ -434,6 +482,7 @@ void NazoManager::SetCondition(std::string_view c, const glm::vec3& target) {
+             w[3] |= 0x100;
+             game_.NoteArchive("photo:PhotoOption");
+             SetAssetEnable("FrameOption", true);
++            // 0x1265190: subliminal service +0x10(1, 1, 0), the flag adds the second short noise burst
+             game_.Effects().ShowSubliminalImage(1, true, false);
+             Sound2D(kSoundPhoto);
+         }
+@@ -480,6 +529,7 @@ void NazoManager::Commit() {
+             if (p.bit == armed_flag_) {
+                 SetAssetEnable(p.name, false);
+                 SetAssetEnable(p.frame, true);
++                // 0x12676F0: subliminal service +0x10(image, 1, 0) with the second noise burst
+                 game_.Effects().ShowSubliminalImage(p.image, true, false);
+                 Sound2D(kSoundPhoto);
+                 word_[3] |= p.bit;
+@@ -504,6 +554,8 @@ void NazoManager::UpdatePeephole(float dt) {
+         peephole_timer_ += dt;
+     }
+     if ((w & 8) && peephole_timer_ > 0.3f) {
++        // a theater sound that never started (PostSound gave no id: the event missing or the sound not ready) holds the
++        // view to the limit instead of ending it at once, which marked the peephole cleared after one frame of the overlay
+         const bool playing = peephole_sound_ == 0 || game_.IsSoundPlaying(peephole_sound_);
+         if (!(playing && peephole_timer_ <= kPeepholeHoldLimit)) {
+             w = 0x10;
+@@ -536,6 +588,10 @@ void NazoManager::UpdatePeephole(float dt) {
+     }
+ }
+ 
++// 0x1267390: while the Peephole is active and not finished, a falling zoom ends the look: MirrorCapture viewport bit 1
++// off, FullScreenBlur started again (+0x10), ResetState(2) (0x1265AF0: word and cleared byte 0, every nazo timer,
++// the armed action, the step counter and the pending clear sound cleared; the state stays active, so the hole can be
++// looked through again), the overlay removed on the next update, Stop_Peephole_Theater and Set_state_none
+ void NazoManager::AbortPeephole() {
+     if (!IsActive(NazoId::Peephole) || (word_[2] & 0x10)) {
+         return;
+@@ -617,6 +673,7 @@ void NazoManager::UpdateTrueEnd(float dt) {
+ }
+ 
+ void NazoManager::Update(float dt) {
++    // 0x1267390 marks the overlay for removal (+0x46) and the nazo update of the next game frame removes it
+     if (hide_effect_next_frame_) {
+         ++hide_ticks_;
+     }
+@@ -641,8 +698,13 @@ void NazoManager::Update(float dt) {
+         active_mask_ &= ~2u;
+     }
+     UpdatePeephole(dt);
+-    if (IsActive(NazoId::Photo) && word_[3] == 0x1F8) {
++    // 0x1264B90 tests word3 == 0x1F8 exactly, but Activate (0x1265B70) sets bit 4 and nothing clears it, so with five pieces and
++    // the option frame the word is 0x1FC and Photo stays active (the original never completes it). The Archive's entry is the
++    // port's own: it tests the piece and option bits only.
++    if ((word_[3] & 0x1F8) == 0x1F8) {
+         game_.NoteArchive("photo:complete");
++    }
++    if (IsActive(NazoId::Photo) && word_[3] == 0x1F8) {
+         OnClear(NazoId::Photo);
+         active_mask_ &= ~8u;
+     }
+diff --git a/src/game/nazo.h b/src/game/nazo.h
+index 4bc7301..d569cd5 100644
+--- a/src/game/nazo.h
++++ b/src/game/nazo.h
+@@ -45,14 +45,23 @@ public:
+     uint32_t Word(NazoId id) const { return word_[Index(id)]; }
+     NazoState State(NazoId id) const;
+     void ResetAllStates();
++    // every puzzle still at word 0 (never set this session) as Deactivate leaves it
++    void DeactivateUnset();
++    // a new session (loop browser pick, progress reset): every state, timer and counter as at boot; the stage assets stay
+     void ResetSession();
++    // the state ResetSession sets, one line (Game::DescribeSessionState)
+     std::string DescribeSession() const;
+     void CancelPendingClearSound() { clear_sound_pending_ = false; }
+     void SetCondition(std::string_view condition, const glm::vec3& target = glm::vec3(0.0f));
+     bool IsActionArmed() const { return action_armed_; }
+     bool IsPeepholeTheaterActive() const { return (word_[2] & 8) != 0; }
++    // nazo service +0x60 (0x1267390), called by the camera's zoom-out branch (0x984A62) on every frame the zoom falls
+     void AbortPeephole();
++    // translation of the `Peephole` control asset (GetAssetTransform 0x9125D0), the pivot of the theater camera
+     bool PeepholePosition(glm::vec3& out) const { return AssetPosition("Peephole", out); }
++    // the Peephole asset's world transform in the current stage (its axes give the hole's direction)
++    bool PeepholeTransform(glm::mat4& out) const;
++    // any control asset's translation (XMarkText, HELL_H, ...), for the input script's fent
+     bool ControlAssetPosition(std::string_view name, glm::vec3& out) const { return AssetPosition(name, out); }
+     bool PeepholeEye(glm::vec3& out) const {
+         if (!peephole_eye_valid_ || !IsPeepholeTheaterActive()) return false;
+@@ -99,6 +108,7 @@ private:
+     float true_end_timer_ = 0.0f;
+     int frames_since_hide_ = 0;
+     int hide_ticks_ = 0;
++    // AbortPeephole calls that went through (the zoom-out branch, once per game frame of a falling zoom), logged per clear
+     int abort_calls_ = 0;
+     int armed_state_ = 0;
+     uint32_t armed_flag_ = 0;
+diff --git a/src/game/player.cpp b/src/game/player.cpp
+index 37a2fa9..8fa9bdd 100644
+--- a/src/game/player.cpp
++++ b/src/game/player.cpp
+@@ -115,6 +115,7 @@ void Player::Spawn(const glm::mat4& world) {
+     handy_light.enable = true;
+     spawned = true;
+     handoff_weight_ = 0.0f;
++    handoff_anchor_pending_ = false;
+     ResetLocomotion();
+     UpdateEye(0.0f);
+     PublishNow();
+@@ -122,6 +123,15 @@ void Player::Spawn(const glm::mat4& world) {
+             glm::degrees(body_yaw_));
+ }
+ 
++void Player::DemoWarp(const glm::vec3& position, float fox_yaw) {
++    const bool standing = standing_;
++    const float idle_timer = idle_timer_;
++    Warp(position, fox_yaw);
++    standing_ = standing;
++    idle_timer_ = idle_timer;
++    PublishNow();
++}
++
+ void Player::Warp(const glm::vec3& position, float fox_yaw) {
+     controller.position = position;
+     controller.Reset();
+@@ -129,6 +139,7 @@ void Player::Warp(const glm::vec3& position, float fox_yaw) {
+     yaw = target_yaw = fox_yaw + kPi;
+     look_velocity_ = glm::vec2(0.0f);
+     handoff_weight_ = 0.0f;
++    handoff_anchor_pending_ = false;
+     ResetLocomotion();
+     UpdateEye(0.0f);
+     PublishNow();
+@@ -147,12 +158,14 @@ void Player::ResetLocomotion() {
+     draw_sync_ = true;
+ }
+ 
+-void Player::HandCameraBack(const glm::vec3& position, float yaw_value, float pitch_value) {
++void Player::HandCameraBack(const glm::vec3& position, float yaw_value, float pitch_value, bool anchor_after_move) {
+     yaw = target_yaw = yaw_value;
+     pitch = target_pitch = ClampPitch(pitch_value);
+     look_velocity_ = glm::vec2(0.0f);
+     handoff_local_ = WorldToBody(position);
+     handoff_weight_ = 1.0f;
++    handoff_world_ = position;
++    handoff_anchor_pending_ = anchor_after_move;
+     eye_ = position;
+ }
+ 
+@@ -277,6 +290,8 @@ void Player::LocomotionFrame(const PlayerFrameContext& context) {
+         if (!stand_node && body_.ClipKind() != PlayerBody::Kind::Stop) {
+             body_.Play(PlayerBody::Kind::Stop, body_.Clip());
+         }
++    } else if (stand_node && m < 0.1f) {
++        // Neutral stick after a demo must not trigger a new start step during debounce.
+     } else if (stand_node || body_.ClipKind() == PlayerBody::Kind::Stop) {
+         body_.Play(PlayerBody::Kind::Start, direction);
+     } else if (body_.ClipKind() == PlayerBody::Kind::Node && body_.Clip() != direction) {
+@@ -306,8 +321,8 @@ void Player::UpdateLook(float dt, const InputState& input, const PlayerFrameCont
+     }
+     const float sx = context.invert_x ? -1.0f : 1.0f;
+     const float sy = context.invert_y ? -1.0f : 1.0f;
+-    float x = (lock_b & 2) ? 0.0f : PadAxis(input.right_stick.x);
+-    float y = (lock_b & 2) ? 0.0f : PadAxis(input.right_stick.y);
++    float x = (lock_b & 2) ? 0.0f : PadAxis(input.right_stick.x) * gamepad_sensitivity;
++    float y = (lock_b & 2) ? 0.0f : PadAxis(input.right_stick.y) * gamepad_sensitivity;
+     glm::vec2 light(x * sx, y * sy);
+     if (!(lock_b & 1)) {
+         light.x += 0.5f * PadAxis(input.left_stick.x);
+@@ -533,6 +548,7 @@ void Player::Update(float tick_dt, const InputState& input, const CollisionWorld
+     if (PlayerLocomotionData().loaded) {
+         UpdateBody(dt, world);
+     }
++    if (handoff_anchor_pending_) { handoff_anchor_pending_ = false; handoff_local_ = WorldToBody(handoff_world_); }
+     UpdateEye(dt);
+     if (draw_pose_ && PlayerLocomotionData().loaded) {
+         UpdateDrawPose(dt, world);
+diff --git a/src/game/player.h b/src/game/player.h
+index 1daa3d8..191d8b2 100644
+--- a/src/game/player.h
++++ b/src/game/player.h
+@@ -124,8 +124,10 @@ public:
+     bool LeftStickLocked() const { return (locks.Mask('B') & 1) != 0; }
+ 
+     void SetDisableLeftStick(bool disable);
++    float gamepad_sensitivity = 1.0f;
++    void DemoWarp(const glm::vec3& position, float fox_yaw);
+     void Warp(const glm::vec3& position, float fox_yaw);
+-    void HandCameraBack(const glm::vec3& position, float yaw_value, float pitch_value);
++    void HandCameraBack(const glm::vec3& position, float yaw_value, float pitch_value, bool anchor_after_move = false);
+     void FollowCamera(float yaw_value, float pitch_value);
+ 
+     CharacterController controller;
+@@ -190,6 +192,8 @@ private:
+     float roll_ = 0.0f;
+     glm::vec3 handoff_local_{0.0f};
+     float handoff_weight_ = 0.0f;
++    glm::vec3 handoff_world_{0.0f};
++    bool handoff_anchor_pending_ = false;
+     float body_yaw_ = 0.0f;
+     float body_yaw_target_ = 0.0f;
+     struct Published {
+diff --git a/src/game/sound_captions.cpp b/src/game/sound_captions.cpp
+new file mode 100644
+index 0000000..5a9b696
+--- /dev/null
++++ b/src/game/sound_captions.cpp
+@@ -0,0 +1,195 @@
++#include "game/sound_captions.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <string_view>
++
++#include "engine/core/log.h"
++
++namespace pt::game {
++namespace {
++
++constexpr CaptionRule kRules[] = {
++    {0xBA6F9BBE, nullptr, "pc_cap_baby_laugh", false, 4.0f, 1, 2},
++    {0x8D85EE16, nullptr, "pc_cap_pulse", false, 6.0f, 0, 2},
++    {0xDE941744, nullptr, "pc_cap_pulse_end", false, 3.0f, 0, 2},
++    {0x70FEA2B2, "Play_tel_10_call", "pc_cap_phone", true, 4.0f, 1, 2},
++    {0x0C683F5C, "Play_sfx_clock_bell", "pc_cap_bell", false, 4.0f, 1, 2},
++    {0xF27DAC95, nullptr, "pc_cap_clear", false, 4.0f, 1, 2},
++    {0x5252493F, nullptr, "pc_cap_low_tone", false, 3.0f, 1, 2},
++    {0xA5FDFC86, nullptr, "pc_cap_gouge", false, 3.0f, 0, 2},
++    {0xE4B855B2, nullptr, "pc_cap_photo", false, 3.0f, 1, 2},
++    {0xD567DD28, "Play_bgm_herald01", "pc_cap_herald", false, 5.0f, 1, 2},
++    {0xC910062E, "Play_voice_ene_breath_01", "pc_cap_lisa_breath", true, 4.0f, 1, 2},
++    {0x9983E7F9, "Play_voice_ene_cry_f020", "pc_cap_lisa_cry", true, 4.0f, 1, 2},
++    {0xAD52F3C2, "Play_voice_ene_cry_s_01", "pc_cap_lisa_cry", true, 4.0f, 1, 2},
++    {0x0CB2A9B7, "Play_voice_ene_cry_l_01", "pc_cap_lisa_cry", true, 4.0f, 1, 2},
++    {0x958C5411, "Play_voice_ene_laugh_01", "pc_cap_lisa_laugh", true, 4.0f, 1, 2},
++    {0x7B136101, "Play_ene_fs_chase_01", "pc_cap_steps_fast", true, 3.0f, 1, 2},
++    {0xB8D5B537, "Play_ene_fs_f040_01", "pc_cap_steps", true, 4.0f, 1, 2},
++    {0xF9E2D015, "Play_ene_fs_f060_01", "pc_cap_steps", true, 4.0f, 1, 2},
++    {0x52B9C804, "Play_ene_fs_f070_01", "pc_cap_steps", true, 4.0f, 1, 2},
++    {0x848AAACE, "Play_man_fs_f100_01", "pc_cap_steps_heavy", true, 4.0f, 1, 2},
++    {0xC35146B3, "Play_voice_f030_baby_cry_s_lp", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0x3B0C4560, "Play_voice_f060_baby_cry_s_lp", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0x33794C06, "Play_voice_f060_baby_cry_m_lp", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0xA8F0DD81, "Play_voice_f060_baby_cry_l_lp", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0xE4388725, "Play_voice_f070_baby_cry_m_lp", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0x4EC0C30A, "Play_voice_f070_baby_cry_l_lp", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0xD7A9224D, "Play_voice_f090_baby_cry_l", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0x4B307DCC, "Play_voice_f090_baby_cry_l_lp", "pc_cap_baby_cry", true, 4.0f, 1, 1},
++    {0xCDD941C6, "Play_voice_f080_baby_cry_s_lp", "pc_cap_baby_fridge", true, 4.0f, 1, 1},
++    {0xF24E571D, "Play_sfx_door_struck_01", "pc_cap_knock", true, 3.0f, 1, 1},
++    {0xF24E571E, "Play_sfx_door_struck_02", "pc_cap_knock", true, 3.0f, 1, 1},
++    {0xDCA2AB1F, "Play_sfx_head_struck_01", "pc_cap_thud", true, 3.0f, 0, 1},
++    {0xDCA2AB1C, "Play_sfx_head_struck_02", "pc_cap_thud", true, 3.0f, 0, 1},
++    {0x22072942, "Play_sfx_door_hit_01", "pc_cap_door_rattle", false, 2.5f, 0, 1},
++    {0xA4D5B591, "Play_sfx_door_open_01", "pc_cap_door_open", true, 2.5f, 0, 0},
++    {0xA4D5B592, "Play_sfx_door_open_02", "pc_cap_door_open", true, 2.5f, 0, 0},
++    {0xA4D5B593, "Play_sfx_door_open_03", "pc_cap_door_open", true, 2.5f, 0, 0},
++    {0xA4D5B594, "Play_sfx_door_open_04", "pc_cap_door_open", true, 2.5f, 0, 0},
++    {0xA4D5B595, "Play_sfx_door_open_05", "pc_cap_door_open", true, 2.5f, 0, 0},
++    {0xA4D5B596, "Play_sfx_door_open_06", "pc_cap_door_open", true, 2.5f, 0, 0},
++    {0xA4D5B597, "Play_sfx_door_open_07", "pc_cap_door_open", true, 2.5f, 0, 0},
++    {0xF02CAD37, "Play_sfx_door_close_01", "pc_cap_door_slam", true, 2.5f, 0, 0},
++    {0xF02CAD34, "Play_sfx_door_close_02", "pc_cap_door_slam", true, 2.5f, 0, 0},
++    {0xF02CAD35, "Play_sfx_door_close_03", "pc_cap_door_slam", true, 2.5f, 0, 0},
++    {0x715D933C, "Play_sfx_wood_dr_creak_l_01", "pc_cap_door_creak", true, 3.0f, 0, 0},
++    {0x237160FD, "Play_sfx_wood_dr_creak_s_01", "pc_cap_door_creak", true, 3.0f, 0, 0},
++    {0x0BAAD84D, "Play_sfx_windows_break", "pc_cap_window", true, 3.0f, 2, 2},
++    {0xFA72BDCE, "Play_sfx_light_off_01", "pc_cap_lights_off", false, 2.5f, 0, 0},
++    {0x700D6EC0, "Play_sfx_light_on_01", "pc_cap_lights_on", false, 2.5f, 0, 0},
++    {0xF1A9F09A, "Play_sfx_heartbeat", "pc_cap_heartbeat", false, 4.0f, 0, 0},
++    {0x82963C93, "Play_sfx_house_creak_01", "pc_cap_creak", false, 4.0f, 0, 0},
++    {0x255ECF63, "Play_radio_noise_lp", "pc_cap_radio_static", true, 4.0f, 0, 0},
++    {0x4810A725, "Play_sfx_bug_loop_01", "pc_cap_static", false, 4.0f, 0, 0},
++    {0x270D9BAC, "PT_Hint_Soft_Notes", "pc_cap_soft_notes", false, 3.5f, 0, 2},
++    {0xE5067FE7, "PT_Hint_Soft_Heartbeat", "pc_cap_soft_heartbeat", false, 2.0f, 0, 2},
++    {0x735D8E0D, "PT_Hint_Sad_Note", "pc_cap_sad_note", false, 4.0f, 0, 2},
++    {0x9E69FB14, "PT_Intercom_Chime", "pc_cap_intercom_chime", true, 3.5f, 0, 1},
++    {0x568431F2, "PT_Intercom_Hum", "pc_cap_intercom_hum", true, 4.0f, 0, 0},
++    {0x44859513, "PT_Intercom_Crackle", "pc_cap_intercom_crackle", true, 2.5f, 0, 1},
++};
++
++}
++
++std::span<const CaptionRule> SoundCaptions::Rules() {
++    return kRules;
++}
++
++const CaptionRule* SoundCaptions::Find(uint32_t event) {
++    for (const CaptionRule& rule : kRules) {
++        if (rule.event == event) {
++            return &rule;
++        }
++    }
++    return nullptr;
++}
++
++CaptionSide SoundCaptions::SideOf(const glm::vec3& listener, const glm::vec3& forward, const glm::vec3& source) {
++    glm::vec2 to(source.x - listener.x, source.z - listener.z);
++    glm::vec2 facing(forward.x, forward.z);
++    const float distance = glm::length(to);
++    const float length = glm::length(facing);
++    if (distance < 1.0f || length < 1.0e-4f) {
++        return CaptionSide::None;
++    }
++    to /= distance;
++    facing /= length;
++    const float along = glm::dot(to, facing);
++    const float across = to.x * -facing.y + to.y * facing.x;
++    if (along >= 0.7071f) {
++        return CaptionSide::Ahead;
++    }
++    if (along <= -0.7071f) {
++        return CaptionSide::Behind;
++    }
++    return across >= 0.0f ? CaptionSide::Right : CaptionSide::Left;
++}
++
++float SoundCaptions::Line::Alpha() const {
++    const float hold = rule ? rule->hold : 0.0f;
++    return std::clamp((hold - age) / 0.5f, 0.0f, 1.0f);
++}
++
++void SoundCaptions::SetEnabled(bool on) {
++    if (on == enabled_) {
++        return;
++    }
++    enabled_ = on;
++    log_posts_ = on && std::getenv("PT_LOG_SOUND_POSTS") != nullptr;
++    if (!on) {
++        Clear();
++    }
++}
++
++void SoundCaptions::Clear() {
++    lines_.clear();
++    pulse_ = 0.0f;
++}
++
++void SoundCaptions::Post(uint32_t event, const std::optional<glm::vec3>& source) {
++    if (!enabled_) {
++        return;
++    }
++    if (log_posts_) {
++        LogInfo("sound caption: post {:08X}{}", event, Find(event) ? " (has a caption)" : "");
++    }
++    const CaptionRule* rule = Find(event);
++    if (!rule) {
++        return;
++    }
++    ++posted_;
++    const std::string_view key = rule->key;
++    for (Line& line : lines_) {
++        if (std::string_view(line.rule->key) == key) {
++            line.rule = rule;
++            line.age = 0.0f;
++            line.source = rule->positional ? source : std::nullopt;
++            return;
++        }
++    }
++    if (lines_.size() >= kMaxLines) {
++        auto victim = lines_.begin();
++        for (auto it = lines_.begin(); it != lines_.end(); ++it) {
++            if (it->rule->priority < victim->rule->priority) {
++                victim = it;
++            }
++        }
++        if (victim->rule->priority > rule->priority) {
++            return;
++        }
++        lines_.erase(victim);
++    }
++    Line line;
++    line.rule = rule;
++    line.source = rule->positional ? source : std::nullopt;
++    lines_.push_back(line);
++    LogInfo("sound caption: {} ({}){}", rule->key, rule->name ? rule->name : "unnamed event", source && rule->positional ? " with a place" : "");
++    if (rule->pulse > 0) {
++        pulse_ = kPulseSeconds;
++        pulse_strength_ = rule->pulse >= 2 ? 0.7f : 0.35f;
++    }
++}
++
++void SoundCaptions::Update(float dt, const glm::vec3& listener, const glm::vec3& forward) {
++    for (Line& line : lines_) {
++        line.age += dt;
++        line.side = line.source ? SideOf(listener, forward, *line.source) : CaptionSide::None;
++    }
++    std::erase_if(lines_, [](const Line& line) { return line.rule && line.age >= line.rule->hold; });
++}
++
++std::pair<uint8_t, uint8_t> SoundCaptions::Pulse(float dt) {
++    if (pulse_ <= 0.0f) {
++        return {0, 0};
++    }
++    const float level = pulse_strength_ * (pulse_ / kPulseSeconds);
++    pulse_ = std::max(0.0f, pulse_ - dt);
++    const uint8_t small = static_cast<uint8_t>(std::clamp(level, 0.0f, 1.0f) * 255.0f);
++    const uint8_t large = pulse_strength_ > 0.5f ? static_cast<uint8_t>(small / 3) : uint8_t{0};
++    return {large, small};
++}
++
++}
+diff --git a/src/game/sound_captions.h b/src/game/sound_captions.h
+new file mode 100644
+index 0000000..bb6b8f9
+--- /dev/null
++++ b/src/game/sound_captions.h
+@@ -0,0 +1,61 @@
++#pragma once
++
++#include <glm/glm.hpp>
++
++#include <cstdint>
++#include <optional>
++#include <span>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace pt::game {
++
++struct CaptionRule {
++    uint32_t event;
++    const char* name;
++    const char* key;
++    bool positional;
++    float hold;
++    uint8_t pulse;
++    uint8_t priority;
++};
++
++enum class CaptionSide : uint8_t { None, Ahead, Left, Right, Behind };
++
++class SoundCaptions {
++public:
++    static std::span<const CaptionRule> Rules();
++    static const CaptionRule* Find(uint32_t event);
++    static CaptionSide SideOf(const glm::vec3& listener, const glm::vec3& forward, const glm::vec3& source);
++
++    struct Line {
++        const CaptionRule* rule = nullptr;
++        std::optional<glm::vec3> source;
++        CaptionSide side = CaptionSide::None;
++        float age = 0.0f;
++        float Alpha() const;
++    };
++
++    void SetEnabled(bool on);
++    bool Enabled() const { return enabled_; }
++    void Post(uint32_t event, const std::optional<glm::vec3>& source);
++    void Update(float dt, const glm::vec3& listener, const glm::vec3& forward);
++    void Clear();
++    const std::vector<Line>& Lines() const { return lines_; }
++    std::pair<uint8_t, uint8_t> Pulse(float dt);
++    uint64_t Posted() const { return posted_; }
++
++    static constexpr size_t kMaxLines = 3;
++    static constexpr float kPulseSeconds = 0.25f;
++
++private:
++    bool enabled_ = false;
++    std::vector<Line> lines_;
++    float pulse_ = 0.0f;
++    float pulse_strength_ = 0.0f;
++    uint64_t posted_ = 0;
++    bool log_posts_ = false;
++};
++
++}
+diff --git a/src/game/stage_manager.cpp b/src/game/stage_manager.cpp
+index 86a8fd6..46ddb91 100644
+--- a/src/game/stage_manager.cpp
++++ b/src/game/stage_manager.cpp
+@@ -262,6 +262,7 @@ std::unique_ptr<Stage> StageManager::Load(const std::string& fpk_path, const std
+     const uint32_t models_before = models_.Loaded() + models_.Failed();
+     const double read_before = models_.Textures().ReadMs();
+     const double upload_before = models_.Textures().UploadMs();
++    const ModelCache::StageScope stage_models(models_);
+     double models_ms = 0.0;
+     double geoms_ms = 0.0;
+     for (const auto& file : stage->files) {
+@@ -269,6 +270,7 @@ std::unique_ptr<Stage> StageManager::Load(const std::string& fpk_path, const std
+             const auto model_started = clock::now();
+             const auto pre_model = parsed.models.find(placement.model_file);
+             const ModelEntry* model = models_.Get(placement.model_file, pre_model != parsed.models.end() ? pre_model->second.get() : nullptr);
++            if (model) { models_.AddStageRef(placement.model_file); stage->model_refs.push_back(placement.model_file); }
+             const auto model_done = clock::now();
+             models_ms += ms(model_started, model_done);
+             if (model) {
+@@ -528,6 +530,7 @@ void StageManager::Unload(std::unique_ptr<Stage> stage) {
+         on_unloading(*stage);
+     }
+     LogInfo("stage: {} (id {}, {}) unloaded", stage->label, stage->id, stage->package_path);
++    for (const auto& path : stage->model_refs) models_.ReleaseStageRef(path);
+     stage.reset();
+     MarkVisualsDirty();
+     MarkCollisionDirty();
+diff --git a/src/game/stage_manager.h b/src/game/stage_manager.h
+index e827345..182cfeb 100644
+--- a/src/game/stage_manager.h
++++ b/src/game/stage_manager.h
+@@ -86,6 +86,7 @@ struct Stage {
+         mutable Cache cache;
+     };
+     std::vector<CollisionPiece> collision;
++    std::vector<std::string> model_refs;
+     bool walk_detail_surfaces = false;
+ 
+     glm::mat4 ToWorld(const glm::mat4& file_space) const { return file_to_world * file_space; }
+diff --git a/src/game/trap_system.cpp b/src/game/trap_system.cpp
+index 4dbba70..31fff74 100644
+--- a/src/game/trap_system.cpp
++++ b/src/game/trap_system.cpp
+@@ -57,6 +57,7 @@ void TrapSystem::DumpTraps(const Stage& stage) const {
+ }
+ 
+ bool TrapSystem::PlayerInside(const Stage& stage, const TrapPlacement& trap) const {
++    // 0xBEEC20: a point query at the trap object
+     const glm::vec3 point = game_.GetPlayer().TrapPoint();
+     for (const glm::mat4& box : trap.boxes) {
+         const glm::vec3 local(glm::inverse(stage.ToWorld(box)) * glm::vec4(point, 1.0f));
+@@ -83,6 +84,12 @@ bool TrapSystem::ButtonPressed(const std::string& button) const {
+     return true;
+ }
+ 
++// the XMark's trap reads `Action`, the cross bit (0x917AE0) that is also the interact button: the gouge is the action button
++// (E, Enter, Space, left mouse, cross) or the dedicated X (the X key, the pad button that carries the X label)
++bool TrapSystem::GougePressed() const {
++    return (game_.GetPlayer().FramePressedButtons() & (kPadGouge | kPadAction)) != 0;
++}
++
+ bool TrapSystem::TargetInView(const Context& ctx, const fox2::Entity* locator, float area, glm::vec3* position) const {
+     if (!locator) {
+         return false;
+@@ -109,6 +116,7 @@ bool TrapSystem::Check(const Context& ctx, const TrapCallback& callback) {
+         const float limit = glm::radians(f.GetFloat(e, "degreeLimit", 0, 45.0f));
+         bool dir_ok = true;
+         if (f.GetBool(e, "isCheckPlayerDir")) {
++            // 0x915850 reads the published body rotation (+0x40, the previous frame's), not the camera yaw
+             dir_ok = std::abs(Wrap(player.PublishedBodyFoxYaw() - ref_yaw)) <= limit;
+         }
+         bool button_ok = true;
+@@ -135,7 +143,7 @@ bool TrapSystem::Check(const Context& ctx, const TrapCallback& callback) {
+             if(exec.entity && exec.class_name == "ShTrapExecNazoCallbackDataElement" && f.GetString(*exec.entity,"checkName") == "XMark")gouge=true;
+         }
+         auto in_view = [&]() { return TargetInView(ctx, locator, area, nullptr) &&
+-            (gouge && button == "Action" ? (player.FramePressedButtons() & kPadGouge) != 0 : ButtonPressed(button)); };
++            (gouge && button == "Action" ? GougePressed() : ButtonPressed(button)); };
+         if (!f.GetBool(e, "isOutOfViewAfter")) {
+             return in_view();
+         }
+@@ -272,7 +280,7 @@ int TrapSystem::ExecNazo(const Context& ctx, const fox2::Entity& e) {
+     glm::vec3 position(0.0f);
+     if (!f.GetBool(e, "isOutOfViewAfter")) {
+         const bool gouge = f.GetString(e, "checkName") == "XMark";
+-        if (!(gouge ? (game_.GetPlayer().FramePressedButtons() & kPadGouge) != 0 : ButtonPressed(f.GetString(e, "button")))) {
++        if (!(gouge ? GougePressed() : ButtonPressed(f.GetString(e, "button")))) {
+             return 0;
+         }
+         if (!TargetInView(ctx, locator, area, &position)) {
+@@ -281,6 +289,16 @@ int TrapSystem::ExecNazo(const Context& ctx, const fox2::Entity& e) {
+     } else {
+         ElementState& state = elements_[{ctx.stage->id, &e}];
+         const bool now = TargetInView(ctx, locator, area, &position);
++        if (debug_log && now != state.last_logged) {
++            state.last_logged = now;
++            const glm::vec3 eye = game_.GetCamera().position;
++            const Camera view = game_.GetPlayer().MakeCamera();
++            LogInfo("trap: {} target {} view (flag {}) feet ({:.2f} {:.2f} {:.2f}) eye ({:.2f} {:.2f} {:.2f}) target ({:.2f} {:.2f} {:.2f}) depth {:.2f} (game camera forward ({:.2f} {:.2f} {:.2f}), player camera ({:.2f} {:.2f} {:.2f}))",
++                    f.GetString(e, "checkName"), now ? "enters" : "leaves", TrapFlagString(ctx.flag), game_.GetPlayer().Feet().x,
++                    game_.GetPlayer().Feet().y, game_.GetPlayer().Feet().z, eye.x, eye.y, eye.z, position.x, position.y, position.z,
++                    glm::dot(position - view.position, view.Forward()), game_.GetCamera().Forward().x, game_.GetCamera().Forward().y,
++                    game_.GetCamera().Forward().z, view.position.x, view.position.y, view.position.z);
++        }
+         if (!state.was_in_view) {
+             if (now) {
+                 state.was_in_view = true;
+@@ -339,6 +357,10 @@ void TrapSystem::Update(float dt) {
+             stage_ids.push_back(stage.id);
+         }
+     });
++    // 0xBEF490 gathers the hits of every trap the object is in, 0xBEEC20 sorts them into the OUT, ENTER and INSIDE lists, and
++    // only then 0xBEF910 runs the execs: all OUT, then all ENTER, then all INSIDE. So an exec that enables another trap's
++    // condition takes effect in the next frame, and leaving one box while entering another of the same kind (two MirrorSwitch
++    // boxes of one flag) clears before it sets.
+     /* All OUT execs run first, then ENTER, then INSIDE, after every hit is gathered (0xBEF910): an exec that enables another trap only takes effect next frame. */
+     struct Pending {
+         uint32_t stage_id;
+@@ -359,6 +381,8 @@ void TrapSystem::Update(float dt) {
+                     LogInfo("trap: {} {}", inside ? "enter" : "leave", trap.name);
+                 }
+                 was_inside = inside;
++                // --trap-log: follow the MirrorSwitch traps (the ones that drive the mirror capture) and the viewport bits
++                // they set. The player's point is the controller sphere's centre 0xB010B0 tests them with.
+                 if (debug_log && trap.name.find("Mirror") != std::string::npos) {
+                     const glm::vec3 p = game_.GetPlayer().TrapPoint();
+                     const glm::vec3 feet = game_.GetPlayer().Feet();
+@@ -394,6 +418,7 @@ void TrapSystem::Update(float dt) {
+     }
+     for (auto* list : {&out, &enter, &in}) {
+         for (const Pending& pending : *list) {
++            // an exec may have unloaded the stage (a floor change); its remaining hits go with it
+             if (game_.Stages().FindById(pending.stage_id) != pending.ctx.stage) {
+                 continue;
+             }
+diff --git a/src/game/trap_system.h b/src/game/trap_system.h
+index a42d9f0..7717789 100644
+--- a/src/game/trap_system.h
++++ b/src/game/trap_system.h
+@@ -38,6 +38,7 @@ private:
+     };
+     struct ElementState {
+         bool was_in_view = false;
++        bool last_logged = false;
+         float timer = 0.0f;
+         bool done = false;
+     };
+@@ -68,6 +69,7 @@ private:
+     float TrapYaw(const Context& ctx) const;
+     bool TargetInView(const Context& ctx, const fox2::Entity* locator, float area, glm::vec3* position) const;
+     bool ButtonPressed(const std::string& button) const;
++    bool GougePressed() const;
+ 
+     Game& game_;
+     std::unordered_map<Key, bool, KeyHash> traps_;
+diff --git a/src/game/ui/archive_view.cpp b/src/game/ui/archive_view.cpp
+index 21a4d21..19333af 100644
+--- a/src/game/ui/archive_view.cpp
++++ b/src/game/ui/archive_view.cpp
+@@ -19,6 +19,7 @@
+ namespace pt::game {
+ namespace {
+ 
++// the hallway's data set, where the frame on the wall holds the photo pieces (gameplay.md 6.4)
+ constexpr const char* kHallwayData = "/Assets/sh/level/promotion/pt_2014/hallway/pt14_hallway.fpkd";
+ constexpr std::string_view kNazoGroup = "pt14_hallway_nazo|shsb_labl001_mapc";
+ 
+@@ -57,8 +58,8 @@ glm::vec2 ArchiveView::TextureSize(UiAssets& assets, const std::string& path) {
+ }
+ 
+ bool ArchiveView::LoadPiece(UiAssets& assets, const std::string& model, const glm::mat4& to_plane, Piece& out) {
+-    const auto bytes = assets.Files().ReadFile(model);
+     FmdlModel fmdl;
++    const auto bytes = assets.Files().ReadFile(model);
+     if (!bytes || !LoadFmdl(*bytes, model, fmdl) || fmdl.mesh.vertices.empty()) {
+         LogWarn("archive: photo piece {} unreadable", model);
+         return false;
+@@ -79,6 +80,8 @@ bool ArchiveView::LoadPiece(UiAssets& assets, const std::string& model, const gl
+     return true;
+ }
+ 
++// a piece alone (its model's own plane), or "complete": the pieces the frame holds, placed as the hallway's data places them, in
++// the plane of the frame's first piece
+ const ArchiveView::Photo& ArchiveView::LoadPhoto(UiAssets& assets, const std::string& name) {
+     Photo& photo = photos_[name];
+     if (photo.loaded) return photo;
+@@ -95,6 +98,7 @@ const ArchiveView::Photo& ArchiveView::LoadPhoto(UiAssets& assets, const std::st
+             if (!file->Load(entry.path, data)) continue;
+             const auto stage = BuildStageData(file, kHallwayData);
+             for (const StaticModelPlacement& m : stage->static_models) {
++                // the frame's pieces: the two it starts with and the six the player brings (mapc003 to mapc008, "_frame")
+                 const size_t at = m.name.find(kNazoGroup);
+                 if (at == std::string::npos) continue;
+                 if (m.name.ends_with("_frame") || m.name.ends_with("mapc001_0000") || m.name.ends_with("mapc002_0000")) {
+@@ -156,6 +160,8 @@ bool ArchiveView::DrawPicture(ui::UiBatch& batch, UiAssets& assets, const PcPane
+     glm::vec2 origin;
+     const glm::vec2 shown = Fit(size, lo, hi, origin);
+     if (panel.string) {
++        // the subliminal service's string pass draws the texture's alpha in a tenth of the colour (ShadeString), dark text over the
++        // picture; here over black, at ten times the colour, so it reads white
+         ui::UiDrawParams params = ui::UiDrawParams::Plain(texture);
+         params.extra = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+         batch.Quad(origin, origin + shown, glm::vec2(0.0f), glm::vec2(1.0f), glm::vec4(10.0f, 10.0f, 10.0f, 1.0f), params, ui::UiShade::String,
+@@ -191,6 +197,7 @@ void ArchiveView::DrawLine(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets&
+     UiFont* font = assets.Font(UiFontType::PcSystem, language);
+     if (!font || text.empty()) return;
+     ui::TextLayout layout = ui::LayoutText(text, PanelStyle(*font, size), hi.x - lo.x);
++    // what does not fit the box keeps its first lines (a long name in a small plaque)
+     const int fit = std::max(1, static_cast<int>((hi.y - lo.y) / std::max(layout.line_pitch, 1.0f)));
+     if (static_cast<int>(layout.lines.size()) > fit) layout.lines.resize(static_cast<size_t>(fit));
+     ui::PlaceText(layout, lo, hi, align, align, ui::TextAlign::Center, true);
+@@ -202,26 +209,52 @@ void ArchiveView::DrawFrame(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets
+     const auto solid = [&](glm::vec2 a, glm::vec2 b, glm::vec4 color) {
+         batch.Quad(a, b, glm::vec2(0.0f), glm::vec2(1.0f), color, ui::UiDrawParams::Plain(TextureManager::kWhite), ui::UiShade::Solid, ui::UiBlend::Alpha);
+     };
++    // the picture's own shape inside the cell, or the whole cell when there is none
+     glm::vec2 a = canvas.ToTarget(lo + glm::vec2(inset));
+     glm::vec2 b = canvas.ToTarget(hi - glm::vec2(inset));
+     glm::vec2 pa = a;
+     glm::vec2 pb = b;
+-    const bool picture = !locked && FitPicture(assets, panel, a, b, pa, pb);
++    const bool picture = !locked && !panel.audio && FitPicture(assets, panel, a, b, pa, pb);
+     if (picture) {
+         a = pa - glm::vec2(inset * canvas.scale);
+         b = pb + glm::vec2(inset * canvas.scale);
+     }
+     const float line = std::max(1.0f, std::round((selected ? 2.0f : 1.0f) * canvas.scale));
+     const float edge = selected ? 0.95f : locked ? 0.16f : 0.38f;
++    // the mat: black behind a picture (a string reads white on it), the wall's dark behind an empty frame
+     solid(a, b, glm::vec4(0.0f, 0.0f, 0.0f, picture ? 0.9f : 0.55f));
+     solid({a.x - line, a.y - line}, {b.x + line, a.y}, glm::vec4(1.0f, 1.0f, 1.0f, edge));
+     solid({a.x - line, b.y}, {b.x + line, b.y + line}, glm::vec4(1.0f, 1.0f, 1.0f, edge));
+     solid({a.x - line, a.y}, {a.x, b.y}, glm::vec4(1.0f, 1.0f, 1.0f, edge));
+     solid({b.x, a.y}, {b.x + line, b.y}, glm::vec4(1.0f, 1.0f, 1.0f, edge));
++    if (panel.audio && !locked) {
++        const glm::vec2 center((lo.x + hi.x) * 0.5f, lo.y + (hi.y - lo.y) * 0.38f);
++        const glm::vec4 color(1.0f, 1.0f, 1.0f, selected ? 0.95f : 0.6f);
++        const auto rectangle = [&](glm::vec2 lo, glm::vec2 hi) { solid(canvas.ToTarget(lo), canvas.ToTarget(hi), color); };
++        rectangle(center + glm::vec2(-18.0f, -5.0f), center + glm::vec2(-10.0f, 5.0f));
++        const glm::vec2 cone[] = {center + glm::vec2(-10.0f, -5.0f), center + glm::vec2(0.0f, -13.0f),
++                                 center + glm::vec2(0.0f, 13.0f), center + glm::vec2(-10.0f, 5.0f)};
++        const ui::UiVertex vertices[] = {{canvas.ToTarget(cone[0]), {}, color}, {canvas.ToTarget(cone[1]), {}, color},
++            {canvas.ToTarget(cone[2]), {}, color}, {canvas.ToTarget(cone[0]), {}, color},
++            {canvas.ToTarget(cone[2]), {}, color}, {canvas.ToTarget(cone[3]), {}, color}};
++        batch.Draw(vertices, ui::UiDrawParams::Plain(TextureManager::kWhite), ui::UiShade::Solid, ui::UiBlend::Alpha);
++        for (const float radius : {10.0f, 17.0f}) {
++            for (int i = 0; i < 9; ++i) {
++                const float angle = -0.8f + static_cast<float>(i) * 0.2f;
++                const glm::vec2 p = center + glm::vec2(std::cos(angle), std::sin(angle)) * radius;
++                rectangle(p - glm::vec2(1.2f), p + glm::vec2(1.2f));
++            }
++        }
++        DrawLine(batch, canvas, assets, name, 13.0f, {lo.x + 5.0f, lo.y + (hi.y - lo.y) * 0.66f},
++                 {hi.x - 5.0f, hi.y - 4.0f}, ui::TextAlign::Center, selected ? 0.95f : 0.6f, language);
++        return;
++    }
++    // Captured thumbnails retain their original display values; undecoded files show a name.
+     const bool drawn = picture && DrawPicture(batch, assets, panel, pa, pb, panel.lift);
+     if (drawn) {
+         if (!selected) solid(pa, pb, glm::vec4(0.0f, 0.0f, 0.0f, 0.22f));
+-    } else if (!locked && !name.empty()) {
++    } else if (!locked && !picture && !name.empty()) {
++        // no picture yet (its capture still running, or its file still being decoded): the name in the frame
+         DrawLine(batch, canvas, assets, name, 15.0f, lo + glm::vec2(inset + 8.0f), hi - glm::vec2(inset + 8.0f), ui::TextAlign::Center,
+                  selected ? 0.8f : 0.45f, language);
+     }
+@@ -242,6 +275,7 @@ void ArchiveView::DrawMuseum(ui::UiBatch& batch, const UiCanvas& canvas, UiAsset
+                 const PcPanel panel = page.PanelOf(i);
+                 DrawFrame(batch, canvas, assets, panel, PcText(row->label, language), picture.lo, picture.hi, 4.0f, selected, !row->enabled || panel.locked,
+                           language);
++                // the plaque: the hall's name, and how many of its exhibits are open
+                 const L::Cell cell = L::HallCell(i);
+                 const float alpha = row->enabled ? (selected ? 1.0f : 0.7f) : 0.35f;
+                 DrawLine(batch, canvas, assets, PcText(row->label, language), 17.0f, {cell.lo.x + 4.0f, picture.hi.y + 4.0f},
+@@ -260,6 +294,7 @@ void ArchiveView::DrawMuseum(ui::UiBatch& batch, const UiCanvas& canvas, UiAsset
+         }
+         return;
+     }
++    // the wall: the strip (a short one centred on its own frames), then the spotlight and its plaque
+     const int slots = std::min(n, page.WallVisible());
+     const int visible = std::min(n - page.First(), slots);
+     for (int slot = 0; slot < visible; ++slot) {
+@@ -275,19 +310,27 @@ void ArchiveView::DrawMuseum(ui::UiBatch& batch, const UiCanvas& canvas, UiAsset
+         const PcPanel panel = page.PanelOf(index);
+         DrawFrame(batch, canvas, assets, panel, row->label, cell.lo, cell.hi, 3.0f, selected, !row->enabled || panel.locked, language);
+     }
++    for (const bool right : {false, true}) {
++        const L::Cell arrow = L::WallArrow(right, slots);
++        const bool enabled = right ? cursor < n - 1 : cursor > 0;
++        DrawLine(batch, canvas, assets, right ? ">" : "<", 30.0f, arrow.lo, arrow.hi, ui::TextAlign::Center,
++                 enabled ? 0.95f : 0.22f, language);
++    }
++    // the back button keeps the last exhibit in the spotlight
+     const int shown = std::min(cursor, n - 1);
+     const PcSettingRow* current = page.RowAtIndex(shown);
+     if (!current) return;
+     const PcPanel panel = page.PanelOf(shown);
+     const bool locked = !current->enabled || panel.locked;
+     if (!panel.lines.empty() && !locked) {
+-        const glm::vec2 a = canvas.ToTarget(L::kSpotlight.lo);
+-        const glm::vec2 b = canvas.ToTarget(L::kSpotlight.hi);
++        // a voice: its transcript on a sheet in the frame, the spoken line lit
++        const glm::vec2 a = canvas.ToTarget(L::kTranscript.lo);
++        const glm::vec2 b = canvas.ToTarget(L::kTranscript.hi);
+         PcPanel sheet;
+-        DrawFrame(batch, canvas, assets, sheet, {}, L::kSpotlight.lo, L::kSpotlight.hi, 0.0f, true, false, language);
++        DrawFrame(batch, canvas, assets, sheet, {}, L::kTranscript.lo, L::kTranscript.hi, 0.0f, true, false, language);
+         batch.Quad(a, b, glm::vec2(0.0f), glm::vec2(1.0f), glm::vec4(0.0f, 0.0f, 0.0f, 0.5f), ui::UiDrawParams::Plain(TextureManager::kWhite),
+                    ui::UiShade::Solid, ui::UiBlend::Alpha);
+-        DrawLines(batch, canvas, assets, panel, L::kSpotlight.lo + glm::vec2(22.0f, 18.0f), L::kSpotlight.hi - glm::vec2(22.0f, 14.0f), language);
++        DrawLines(batch, canvas, assets, panel, L::kTranscript.lo + glm::vec2(22.0f, 18.0f), L::kTranscript.hi - glm::vec2(22.0f, 14.0f), language, true);
+     } else {
+         DrawFrame(batch, canvas, assets, panel, current->label, L::kSpotlight.lo, L::kSpotlight.hi, 8.0f, true, locked, language);
+     }
+@@ -300,9 +343,19 @@ void ArchiveView::DrawMuseum(ui::UiBatch& batch, const UiCanvas& canvas, UiAsset
+ }
+ 
+ void ArchiveView::DrawLines(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, const PcPanel& panel, glm::vec2 lo, glm::vec2 hi,
+-                            int language) {
++                            int language, bool complete) {
+     UiFont* font = assets.Font(UiFontType::PcSystem, language);
+     if (!font || panel.lines.empty()) return;
++    if (complete) {
++        std::string text;
++        for (const std::string& line : panel.lines) {
++            if (!text.empty()) text += "\n";
++            text += line;
++        }
++        const ui::TextLayout layout = ui::LayoutTextInBox(text, PanelStyle(*font, 19.0f), lo, hi, true);
++        DrawText(batch, canvas, *font, layout, glm::vec4(1.0f), ui::UiBlend::Alpha);
++        return;
++    }
+     const ui::TextStyle style = PanelStyle(*font, 19.0f);
+     const float width = hi.x - lo.x;
+     std::vector<ui::TextLayout> layouts;
+@@ -311,6 +364,7 @@ void ArchiveView::DrawLines(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets
+         layouts.push_back(ui::LayoutText(line, style, width));
+         heights.push_back(std::max(1, static_cast<int>(layouts.back().lines.size())) * layouts.back().line_pitch + 8.0f);
+     }
++    // the spoken line stays in view: the window starts so that it and the lines before it fit
+     size_t first = 0;
+     const int current = std::clamp(panel.current_line, 0, static_cast<int>(panel.lines.size()) - 1);
+     float above = 0.0f;
+@@ -337,6 +391,7 @@ void ArchiveView::DrawPanel(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets
+     const glm::vec2 a = canvas.ToTarget(lo);
+     const glm::vec2 b = canvas.ToTarget(hi);
+     if (!panel.texture.empty() || !panel.photo.empty()) {
++        // a backdrop the pictures read on (a string is drawn white, an overlay sprite is black where it covers)
+         const glm::vec4 ground = panel.string ? glm::vec4(0.0f, 0.0f, 0.0f, 0.85f) : glm::vec4(0.16f, 0.16f, 0.16f, 0.9f);
+         batch.Quad(a, b, glm::vec2(0.0f), glm::vec2(1.0f), ground, ui::UiDrawParams::Plain(TextureManager::kWhite), ui::UiShade::Solid,
+                    ui::UiBlend::Alpha);
+@@ -356,6 +411,7 @@ void ArchiveView::DrawFullScreen(ui::UiBatch& batch, const UiCanvas& canvas, UiA
+     const glm::vec4 ground = panel.string ? glm::vec4(0.0f, 0.0f, 0.0f, 1.0f) : glm::vec4(0.08f, 0.08f, 0.08f, 1.0f);
+     batch.Quad(glm::vec2(0.0f), full, glm::vec2(0.0f), glm::vec2(1.0f), ground,
+                ui::UiDrawParams::Plain(TextureManager::kWhite), ui::UiShade::Solid, ui::UiBlend::Alpha);
++    // a subliminal string spans the original's 16:9 frame (GameUi::DrawSubliminal); other pictures keep their own shape
+     const glm::vec2 lo = canvas.ToTarget({40.0f, 60.0f});
+     const glm::vec2 hi = canvas.ToTarget({UiCanvas::kWidth - 40.0f, UiCanvas::kHeight - 70.0f});
+     DrawPicture(batch, assets, panel, panel.string ? canvas.ToTarget({0.0f, 0.0f}) : lo,
+diff --git a/src/game/ui/archive_view.h b/src/game/ui/archive_view.h
+index 9fc9ef4..3456085 100644
+--- a/src/game/ui/archive_view.h
++++ b/src/game/ui/archive_view.h
+@@ -17,10 +17,16 @@ class UiAssets;
+ class PcSettingsPage;
+ struct UiCanvas;
+ 
++// The pictures and texts of the PC page's panel (PcPanel): the loop browser's previews, the Archive's textures, subliminal strings,
++// photo pieces and transcripts, in the panel right of a browser page's rows or over the whole screen. Everything is read from the
++// game's data when first shown (UiAssets textures, the pieces' .fmdl and the hallway's data set for the frame)
+ class ArchiveView {
+ public:
++    // the panel inside lo..hi (virtual pixels of the 1280 x 720 canvas)
+     void DrawPanel(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, const PcPanel& panel, glm::vec2 lo, glm::vec2 hi, int language);
++    // the panel's picture over the whole screen, with its title and the hint line
+     void DrawFullScreen(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, const PcPanel& panel, std::string_view hint, int language);
++    // the Museum's page (museum_layout.h): the halls' doorways, or a hall's wall with the cursor's exhibit in the spotlight
+     void DrawMuseum(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, const PcSettingsPage& page, int language);
+ 
+ private:
+@@ -39,13 +45,18 @@ private:
+ 
+     const Photo& LoadPhoto(UiAssets& assets, const std::string& name);
+     bool LoadPiece(UiAssets& assets, const std::string& model, const glm::mat4& to_plane, Piece& out);
++    // the picture fitted into lo..hi (target pixels); false when there is none
++    // `gain` lifts a picture shot in the theater (the Museum's thumbnails, dark as the hallway is)
+     bool DrawPicture(ui::UiBatch& batch, UiAssets& assets, const PcPanel& panel, glm::vec2 lo, glm::vec2 hi, float gain = 1.0f);
++    // the picture's own shape fitted into lo..hi (target pixels); false when the panel has none
+     bool FitPicture(UiAssets& assets, const PcPanel& panel, glm::vec2 lo, glm::vec2 hi, glm::vec2& out_lo, glm::vec2& out_hi);
++    // a frame on the wall (canvas pixels): its line, the mat inside, and the picture (its own shape, framed as it is), the
++    // exhibit's name when there is no picture yet; `selected` lights the frame, `locked` keeps it empty and dim
+     void DrawFrame(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, const PcPanel& panel, std::string_view name, glm::vec2 lo,
+                    glm::vec2 hi, float inset, bool selected, bool locked, int language);
+     void DrawLine(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, std::string_view text, float size, glm::vec2 lo, glm::vec2 hi,
+                   ui::TextAlign align, float alpha, int language);
+-    void DrawLines(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, const PcPanel& panel, glm::vec2 lo, glm::vec2 hi, int language);
++    void DrawLines(ui::UiBatch& batch, const UiCanvas& canvas, UiAssets& assets, const PcPanel& panel, glm::vec2 lo, glm::vec2 hi, int language, bool complete = false);
+     glm::vec2 TextureSize(UiAssets& assets, const std::string& path);
+ 
+     std::map<std::string, Photo> photos_;
+diff --git a/src/game/ui/game_ui.cpp b/src/game/ui/game_ui.cpp
+index 49cc6a6..35ac663 100644
+--- a/src/game/ui/game_ui.cpp
++++ b/src/game/ui/game_ui.cpp
+@@ -290,6 +290,9 @@ void GameUi::Update(Game& game, const InputState& input, float dt) {
+         ClearSubtitles();
+     }
+     ScreenEffects& fx = game.Effects();
++    sound_caption_lines_.clear();
++    if (!game.Paused()) for (const auto& line : game.sound_captions.Lines())
++        sound_caption_lines_.push_back(std::string(PcText(line.rule->key, game.Options().subtitle_language)));
+     language_ = std::clamp(game.Options().subtitle_language, 0, SubtitlePlayer::kLanguageCount - 1);
+     if (language_ != subtitles_.Language()) {
+         subtitles_.SetLanguage(language_);
+@@ -431,6 +434,20 @@ void GameUi::Update(Game& game, const InputState& input, float dt) {
+     }
+ }
+ 
++void GameUi::DrawSoundCaptions(ui::UiBatch& batch, const UiCanvas& canvas) {
++    UiFont* font = assets_.Font(UiFontType::PcSystem, language_);
++    if (!font) return;
++    float y = UiCanvas::kHeight - 160.0f;
++    for (const auto& text : sound_caption_lines_) {
++        ui::TextStyle style; style.font = &font->font; style.font_width = style.font_height = 20.0f;
++        auto layout = ui::LayoutText(text, style, UiCanvas::kWidth * 0.8f);
++        ui::PlaceText(layout, {UiCanvas::kWidth * .1f, y}, {UiCanvas::kWidth * .9f, y + 34},
++                      ui::TextAlign::Center, ui::TextAlign::Center, ui::TextAlign::Center, true);
++        DrawText(batch, canvas, *font, layout, glm::vec4(1.0f), ui::UiBlend::Alpha, ui::UiShade::Border);
++        y -= 36;
++    }
++}
++
+ void GameUi::DrawSubtitle(ui::UiBatch& batch, const UiCanvas& canvas) {
+     SubtitleView view;
+     if (!subtitles_on_ || !subtitles_.Current(hidden_subtitle_, view)) {
+@@ -840,6 +857,7 @@ void GameUi::Record(VkCommandBuffer cmd, VkImageView target, VkExtent2D extent)
+     }
+     layers.push_back({kSubliminalStringPriority, [&] { DrawSubliminal(batch, true); }});
+     layers.push_back({kSubliminalNoisePriority, [&] { DrawSubliminal(batch, false); }});
++    layers.push_back({kSubtitlePriority, [&] { DrawSoundCaptions(batch, canvas); }});
+     layers.push_back({strong_subtitles_ ? kStrongSubtitlePriority : kSubtitlePriority, [&] { DrawSubtitle(batch, canvas); }});
+     if (LetterboxBar(full, letterbox_) > 0.0f && !vr_hud_) {
+         layers.push_back({kLetterboxPriority, [&] { DrawLetterbox(batch, full, letterbox_); }});
+diff --git a/src/game/ui/game_ui.h b/src/game/ui/game_ui.h
+index 4bb6e4b..42097f9 100644
+--- a/src/game/ui/game_ui.h
++++ b/src/game/ui/game_ui.h
+@@ -89,6 +89,8 @@ public:
+ 
+ private:
+     void UpdateSubliminal(Game& game, float dt, bool paused);
++    std::vector<std::string> sound_caption_lines_;
++    void DrawSoundCaptions(ui::UiBatch& batch, const UiCanvas& canvas);
+     void DrawSubtitle(ui::UiBatch& batch, const UiCanvas& canvas);
+     void DrawSubliminal(ui::UiBatch& batch, bool string_pass);
+     uint32_t OverlayTexture(const std::string& name);
+diff --git a/src/game/ui/museum_layout.h b/src/game/ui/museum_layout.h
+index 41c3e04..902bc2d 100644
+--- a/src/game/ui/museum_layout.h
++++ b/src/game/ui/museum_layout.h
+@@ -7,6 +7,11 @@
+ 
+ namespace pt::game {
+ 
++// The Museum's layout (archive_view.h draws it, pc_settings_page.cpp moves the cursor and hit tests the pointer over it), in
++// virtual pixels of the 1280 x 720 canvas. The halls page is a grid of six doorways (three columns, two rows), a picture with the
++// hall's name on a plaque under it. A hall's wall is the exhibit in the spotlight, centred, its plaque under it, and a strip of
++// framed thumbnails along the bottom, scrolled so the cursor's frame is in view; on a wide screen the strip takes the width the
++// screen has (WallVisible), the rest of the page keeps the canvas.
+ struct MuseumLayout {
+     struct Cell {
+         glm::vec2 lo{0.0f};
+@@ -21,6 +26,7 @@ struct MuseumLayout {
+     static constexpr float kHallPlaque = 44.0f;
+     static constexpr float kHallTop = 158.0f;
+     static constexpr float kHallRowGap = 18.0f;
++    // the text rows under the grid (the lock row), one line each
+     static constexpr float kHallTextY = 564.0f;
+     static constexpr float kHallTextHeight = 22.0f;
+ 
+@@ -28,12 +34,17 @@ struct MuseumLayout {
+     static constexpr float kThumbHeight = 72.0f;
+     static constexpr float kThumbGap = 12.0f;
+     static constexpr float kStripTop = 503.0f;
++    static constexpr float kHelpTop = 594.0f;
++    static constexpr float kHelpBottom = 642.0f;
++    static constexpr Cell kTranscript{{210.0f, 156.0f}, {1070.0f, 436.0f}};
+     static constexpr float kCanvasWidth = 1280.0f;
+     static constexpr float kCanvasHeight = 720.0f;
++    // the exhibit in the spotlight (16:9, a picture of another shape is fitted inside) and its plaque
+     static constexpr Cell kSpotlight{{391.0f, 156.0f}, {889.0f, 436.0f}};
+     static constexpr float kPlaqueTitleY = 446.0f;
+     static constexpr float kPlaqueCaptionY = 472.0f;
+ 
++    // the cell of hall i (the picture and its plaque)
+     static Cell HallCell(int i) {
+         const int column = i % kHallColumns;
+         const int row = i / kHallColumns;
+@@ -46,15 +57,25 @@ struct MuseumLayout {
+         cell.hi.y = cell.lo.y + kHallPicture;
+         return cell;
+     }
++    // a text row under the grid (index 0 first)
+     static Cell HallText(int index) {
+         const float y = kHallTextY + index * kHallTextHeight;
+         return {{kCanvasWidth * 0.5f - 300.0f, y - kHallTextHeight * 0.5f}, {kCanvasWidth * 0.5f + 300.0f, y + kHallTextHeight * 0.5f}};
+     }
+ 
++    // the frames that fit the strip: `width` is the screen's width in canvas pixels (the canvas's own on 16:9, more on a wider
++    // screen)
+     static int WallVisible(float width) {
+         const float room = std::max(width, kCanvasWidth) - 180.0f;
+         return std::clamp(static_cast<int>(std::floor((room + kThumbGap) / (kThumbWidth + kThumbGap))), 4, 16);
+     }
++    static Cell WallArrow(bool right, int visible) {
++        const Cell end = WallCell(right ? visible - 1 : 0, visible);
++        const float x = right ? end.hi.x + 16.0f : end.lo.x - 60.0f;
++        return {{x, kStripTop}, {x + 44.0f, kStripTop + kThumbHeight}};
++    }
++
++    // the frame of strip slot `slot` of `visible`, centred on the canvas
+     static Cell WallCell(int slot, int visible) {
+         const float total = visible * kThumbWidth + (visible - 1) * kThumbGap;
+         const float x = kCanvasWidth * 0.5f - total * 0.5f + slot * (kThumbWidth + kThumbGap);
+diff --git a/src/game/ui/pc_settings.cpp b/src/game/ui/pc_settings.cpp
+index 42d8b01..725ff35 100644
+--- a/src/game/ui/pc_settings.cpp
++++ b/src/game/ui/pc_settings.cpp
+@@ -16,6 +16,80 @@ struct Entry {
+ };
+ 
+ constexpr Entry kTexts[] = {
++    {"museum_riddle_listen", {"Okay, listen up, and don't you move. Need to take a piss? Hold it."}},
++    {"museum_riddle_message", {"The show's got just sixty seconds to go, but I got a message for all you folks out there in Radio Land."}},
++    {"museum_riddle_sit_tight", {"So sit tight and bend an ear."}},
++    {"museum_peephole_message", {"I got a message for all you folks out there in Radio Land."}},
++    {"museum_sermon_01", {"Close your eyes."}},
++    {"museum_sermon_02", {"Let your ears listen to the radio."}},
++    {"museum_sermon_03", {"Do you hear my voice?"}},
++    {"museum_sermon_04", {"Can you hear the screams of your own soul?"}},
++    {"museum_sermon_05", {"Let us choose: my voice, which tells the future,"}},
++    {"museum_sermon_06", {"or your tormented thoughts?"}},
++    {"museum_sermon_07", {"Well? What do you choose?"}},
++    {"museum_sermon_08", {"You can choose."}},
++    {"museum_sermon_09", {"Your life. Your future!"}},
++    {"museum_sermon_10", {"Wise as you are, you may already have discovered it."}},
++    {"museum_sermon_11", {"Yes, the radio drama from 75 years ago was the truth."}},
++    {"museum_sermon_12", {"They are here, on our Earth."}},
++    {"museum_sermon_13", {"And they watch and see everything."}},
++    {"museum_sermon_14", {"Do not trust the news."}},
++    {"museum_sermon_15", {"Do not trust the police."}},
++    {"museum_sermon_16", {"They are already controlled by them."}},
++    {"museum_sermon_17", {"So it has been for 75 years now."}},
++    {"museum_sermon_18", {"Only our master can hold them back."}},
++    {"museum_sermon_19", {"You have a right. A right to become one of us."}},
++    {"museum_sermon_20", {"So welcome to our world."}},
++    {"museum_sermon_21", {"Very soon, the gates to a new dimension will open."}},
++    {"pc_microphone_trigger_assign", {"Assign L2 + R2 for the microphone trigger"}},
++    {"pc_note_microphone_trigger", {"Optional input alternative to the microphone. Keyboard and both controller triggers activate it only while the game is listening."}},
++    {"pc_gamepad_sensitivity", {"Gamepad look sensitivity"}},
++    {"pc_note_gamepad_sensitivity", {"Multiplies turn speed after the original stick response. 1 keeps it unchanged."}},
++    {"pc_sound_captions", {"Sound captions"}},
++    {"pc_fps_counter", {"FPS counter"}},
++    {"pc_note_fps_counter", {"Shows the frame rate in the top right corner. With frame generation on it shows the rendered and the shown frame rate, for example 30/60. Not in the original."}},
++    {"pc_note_sound_captions", {"Shows a short caption for the sounds you need to hear to get on: a baby laughing, a phone ringing, steps behind you. A side hint and a short rumble help find them. Dialogue keeps the options screen's subtitles. Not in the original."}},
++    {"pc_cap_baby_laugh", {"[A baby laughs]"}},
++    {"pc_cap_baby_cry", {"[A baby cries]"}},
++    {"pc_cap_baby_fridge", {"[A baby cries in the fridge]"}},
++    {"pc_cap_phone", {"[Phone ringing]"}},
++    {"pc_cap_steps", {"[Footsteps]"}},
++    {"pc_cap_steps_fast", {"[Running footsteps]"}},
++    {"pc_cap_steps_heavy", {"[Heavy footsteps]"}},
++    {"pc_cap_knock", {"[Banging on the door]"}},
++    {"pc_cap_thud", {"[A dull thud]"}},
++    {"pc_cap_door_open", {"[A door opens]"}},
++    {"pc_cap_door_slam", {"[A door slams]"}},
++    {"pc_cap_door_creak", {"[A door creaks]"}},
++    {"pc_cap_door_rattle", {"[A door rattles]"}},
++    {"pc_cap_window", {"[A window shatters]"}},
++    {"pc_cap_lisa_breath", {"[Lisa breathes nearby]"}},
++    {"pc_cap_lisa_cry", {"[Lisa cries]"}},
++    {"pc_cap_lisa_laugh", {"[Lisa laughs]"}},
++    {"pc_cap_herald", {"[Ominous music swells]"}},
++    {"pc_cap_bell", {"[A bell tolls]"}},
++    {"pc_cap_heartbeat", {"[A heartbeat]"}},
++    {"pc_cap_creak", {"[The house creaks]"}},
++    {"pc_cap_radio_static", {"[Radio static]"}},
++    {"pc_cap_lights_off", {"[The lights go out]"}},
++    {"pc_cap_lights_on", {"[The lights come on]"}},
++    {"pc_cap_static", {"[Static crackles]"}},
++    {"pc_cap_soft_notes", {"[A few soft notes]"}},
++    {"pc_cap_soft_heartbeat", {"[A soft heartbeat]"}},
++    {"pc_cap_sad_note", {"[A sad note]"}},
++    {"pc_cap_intercom_chime", {"[An intercom chimes]"}},
++    {"pc_cap_intercom_hum", {"[A low electrical hum]"}},
++    {"pc_cap_intercom_crackle", {"[A brief crackle of static]"}},
++    {"pc_cap_gouge", {"[The X mark is scratched out]"}},
++    {"pc_cap_low_tone", {"[A low tone sounds]"}},
++    {"pc_cap_clear", {"[A soft chime: puzzle solved]"}},
++    {"pc_cap_photo", {"[A soft chime: photo piece found]"}},
++    {"pc_cap_pulse", {"[A deep pulse begins: stand still]"}},
++    {"pc_cap_pulse_end", {"[The pulse stops]"}},
++    {"pc_cap_left", {"(left)"}},
++    {"pc_cap_right", {"(right)"}},
++    {"pc_cap_behind", {"(behind you)"}},
++    {"pc_cap_ahead", {"(ahead)"}},
+     {"pc_frame_limit", {"Frame rate"}},
+     {"pc_note_frame_limit", {"Choose 30 or 60 frames per second. Game speed and image quality stay the same."}},
+     {"pc_note_frame_limit_fixed", {"Frame rate is fixed for this run. Restart normally to change it."}},
+diff --git a/src/game/ui/pc_settings.h b/src/game/ui/pc_settings.h
+index 43f59a2..bf2b5fb 100644
+--- a/src/game/ui/pc_settings.h
++++ b/src/game/ui/pc_settings.h
+@@ -15,8 +15,12 @@ struct PcSettingRow {
+     bool enabled = true;
+     bool wrap = true;
+     bool action = false;
++    // opens another page of the source (Activate), without the confirmation of an action
+     bool link = false;
++    int label_lines = 1;
+     std::string note;
++    // a value with a note here cannot be chosen: the page shows it greyed with this note while the cursor rests on it and
++    // does not pass it to the source (an upscaler the GPU or the SDK cannot run)
+     std::vector<std::string> value_notes;
+     bool ValueDisabled(int v) const { return v >= 0 && v < static_cast<int>(value_notes.size()) && !value_notes[v].empty(); }
+ };
+@@ -27,22 +31,35 @@ struct PcSettingSection {
+     std::vector<PcSettingRow> rows;
+ };
+ 
++// The panel right of a browser page's rows (the loop browser's preview, the Archive's pictures and transcripts; options_menu.cpp
++// draws it), and the same picture over the whole screen while FullScreen() holds
+ struct PcPanel {
++    // a texture of the game's data (.ftex); `string`: a subliminal string, drawn in the subliminal service's shading
+     std::string texture;
+     bool string = false;
++    // a photo piece (.fmdl) cut out of its picture, or "complete": the photo the pieces make in the frame
+     std::string photo;
++    // a picture file on disk (the loop browser's previews)
+     std::string file;
++    // lines of text (a transcript), the one being spoken highlighted
+     std::vector<std::string> lines;
+     int current_line = -1;
++    // the entry's name, over the full screen view
+     std::string title;
++    // the Museum (archive_view.h): a picture file on disk shot of the entry (a cutscene's or model's thumbnail), the plaque's
++    // second line, and a locked exhibit (an empty frame, no picture)
+     std::string thumbnail;
+     std::string caption;
+     bool locked = false;
++    bool audio = false;
++    // how much the wall lifts a thumbnail shot in the theater (the hallway and the start room are dark; a model on a table darker)
+     float lift = 1.0f;
+     bool Empty() const { return texture.empty() && photo.empty() && file.empty() && lines.empty() && thumbnail.empty(); }
+     bool HasPicture() const { return !texture.empty() || !photo.empty() || !file.empty() || !thumbnail.empty(); }
+ };
+ 
++// a page laid out as the Museum's (archive_view.h): the halls, six framed doorways in a grid, or a hall's wall, a strip of framed
++// exhibits under the one in the spotlight
+ enum class PcGallery : uint8_t { None, Halls, Wall };
+ 
+ class PcSettingsSource {
+@@ -56,14 +73,18 @@ public:
+     }
+     virtual void Set(int id, int value) = 0;
+     virtual void Activate(int id) = 0;
++    // the page was opened from the options menu: the source shows its first page
+     virtual void Opened() {}
+     virtual void Closed() {}
+     virtual std::string_view Title() const { return "pc_title"; }
+     virtual int RefreshEveryFrames() const { return 15; }
++    // back was pressed: true when the source went back to its first page from another one (the page stays open)
+     virtual bool Back() { return false; }
+     virtual bool IsLoopBrowser() const { return false; }
++    // rows 2 units apart with smaller labels (the loop browser, the speedrun's results)
+     virtual bool CompactRows() const { return IsLoopBrowser(); }
+     virtual std::string PreviewFile(int) const { return {}; }
++    // a page laid out as the loop browser's (compact rows, a panel on the right) and the panel for a row
+     virtual bool IsBrowser() const { return IsLoopBrowser(); }
+     virtual PcGallery Gallery() const { return PcGallery::None; }
+     virtual PcPanel Panel(int id) const {
+@@ -71,12 +92,20 @@ public:
+         panel.file = PreviewFile(id);
+         return panel;
+     }
++    // the current row's panel fills the screen (an Archive picture); left and right step through the page's rows (StepRow), any
++    // other button goes back (Back)
+     virtual bool FullScreen() const { return false; }
++    // the hint shown at the bottom of the full screen view
+     virtual std::string_view FullScreenHint() const { return {}; }
++    // a row was left by moving the cursor (an Archive voice stops playing)
+     virtual void CursorMoved() {}
++    // the page's cursor row to restore after the source changed the page by itself (the theater's return), -1 none
+     virtual int TakeCursor() { return -1; }
++    // the last Activate kept its page (an Archive entry that plays or opens in place): the cursor stays on its row
+     virtual bool KeepsCursor() const { return false; }
++    // every preview picture the page can show, the current row's first (preloaded when the page opens)
+     virtual std::vector<std::string> PreviewFiles(int) const { return {}; }
++    // a small line in the page's bottom right corner (the Extras page's credit), not translated
+     virtual std::string_view Credit() const { return {}; }
+ };
+ 
+@@ -84,6 +113,8 @@ std::vector<std::string_view> PcDescriptionKeys();
+ 
+ std::string_view PcText(std::string_view key, int language);
+ 
++// a row note that carries values: its text key, then each value after a kPcNoteArgument, which replace {1}, {2}... in the
++// translated text
+ constexpr char kPcNoteArgument = '';
+ std::string PcNoteText(std::string_view note, int language);
+ 
+diff --git a/src/game/ui/pc_settings_page.cpp b/src/game/ui/pc_settings_page.cpp
+index 5363427..2496a72 100644
+--- a/src/game/ui/pc_settings_page.cpp
++++ b/src/game/ui/pc_settings_page.cpp
+@@ -203,6 +203,7 @@ bool PcSettingsPage::GalleryMove(Game& game, uint32_t act) {
+         else if (act & kRawDown) target = std::min(cursor_ + columns, cells);
+         else return false;
+     } else {
++        // the text rows and the back button, one per step; up from the first of them lands on the grid's last row
+         if (act & kRawUp) target = cursor_ - 1;
+         else if (act & kRawDown) target = std::min(cursor_ + 1, n);
+         else return false;
+@@ -423,6 +424,19 @@ PcSettingsPage::Result PcSettingsPage::Update(Game& game, const MenuInput& input
+         return Result::None;
+     }
+     if (input.pointer_valid) {
++        if (Gallery() == PcGallery::Wall && input.click && !rows_.empty()) {
++            const int slots = std::min(static_cast<int>(rows_.size()), WallVisible());
++            const glm::vec2 px(MuseumLayout::kCanvasWidth * 0.5f + input.pointer.x * UiCanvas::kUnit,
++                               MuseumLayout::kCanvasHeight * 0.5f - input.pointer.y * UiCanvas::kUnit);
++            for (const int delta : {-1, 1}) {
++                if (MuseumLayout::WallArrow(delta > 0, slots).Contains(px)) {
++                    const int target = std::clamp(cursor_ + delta, 0, static_cast<int>(rows_.size()) - 1);
++                    if (target != cursor_) Move(game, target - cursor_);
++                    last_pointer_ = input.pointer;
++                    return Result::None;
++                }
++            }
++        }
+         const int hovered = RowAt(input.pointer);
+         if (input.pointer != last_pointer_ && hovered >= 0 && hovered != cursor_) {
+             cursor_ = hovered;
+diff --git a/src/game/ui/subtitle_player.cpp b/src/game/ui/subtitle_player.cpp
+index c9d246d..10f5841 100644
+--- a/src/game/ui/subtitle_player.cpp
++++ b/src/game/ui/subtitle_player.cpp
+@@ -144,6 +144,7 @@ bool SubtitlePlayer::PlayKey(uint32_t key, float offset_seconds, std::optional<g
+         LogWarn("ui: subtitle {:#x} not found", key);
+         return false;
+     }
++    if (key == 0x7980630Bu || entry->id == "tria1000_1g1010") return false;
+     active_.erase(std::remove_if(active_.begin(), active_.end(), [&](const Playing& p) { return p.key == key; }), active_.end());
+     Playing playing;
+     playing.key = key;
+diff --git a/src/main.cpp b/src/main.cpp
+index 954daa9..abf99e1 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1,3 +1,4 @@
++#include "game/museum_transcripts.h"
+ #include <SDL3/SDL.h>
+ #ifndef PT_IOS
+ #define PT_IOS 0
+@@ -1782,6 +1783,8 @@ public:
+         auto microphone_test = Row(kMicrophoneTest, "pc_microphone_test", {"pc_graphics_value"}, 0, "pc_mic_say_jack");
+         microphone_test.link = true;
+         sound.rows.push_back(std::move(microphone_test));
++        sound.rows.push_back(Row(kMicButton, "pc_microphone_trigger_assign", OffOn(), s.voice.key.empty() ? 0 : 1, "pc_note_microphone_trigger"));
++        sound.rows.push_back(Row(kSoundCaptions, "pc_sound_captions", OffOn(), s.audio.sound_captions, "pc_note_sound_captions"));
+         out.push_back(std::move(sound));
+ 
+         pt::game::PcSettingSection controls{"pc_section_controls", 1, {}};
+@@ -1792,6 +1795,8 @@ public:
+         mouse.wrap = false;
+         controls.rows.push_back(std::move(mouse));
+         controls.rows.push_back(Row(kCameraTilt, "pc_camera_tilt", OffOn(), s.camera.roll > 0.5f ? 1 : 0, "pc_note_camera_tilt"));
++        controls.rows.push_back(Row(kFpsCounter, "pc_fps_counter", OffOn(), s.display.fps_counter, "pc_note_fps_counter"));
++        controls.rows.push_back(Row(kPadSensitivity, "pc_gamepad_sensitivity", {"0.5", "1.0", "1.5", "2.0", "2.5", "3.0"}, std::clamp(int(s.input.gamepad_sensitivity * 2) - 1, 0, 5), "pc_note_gamepad_sensitivity"));
+         controls.rows.push_back(Row(kVibration, "pc_vibration", OffOn(), s.input.rumble ? 1 : 0, ""));
+         const int dead_zone_step = Nearest(kDeadZoneSteps, s.input.gamepad_dead_zone);
+         pt::game::PcSettingRow dead_zone = Row(kDeadZone, "pc_dead_zone", {}, dead_zone_step, "pc_note_dead_zone");
+@@ -1934,6 +1939,10 @@ public:
+             u.frame_generation = static_cast<pt::FrameGenKind>(std::clamp(value, 0, static_cast<int>(pt::FrameGenKind::Count) - 1));
+             UpscaleToApp(u, s);
+             break;
++        case kSoundCaptions: s.audio.sound_captions = value != 0; break;
++        case kFpsCounter: s.display.fps_counter = value != 0; break;
++        case kMicButton: s.voice.key = value ? "J" : ""; break;
++        case kPadSensitivity: s.input.gamepad_sensitivity = 0.5f * (std::clamp(value, 0, 5) + 1); break;
+         case kVolume:
+             s.audio.volume = static_cast<float>(std::clamp(value, 0, 20)) * 0.1f;
+             break;
+@@ -2114,11 +2123,37 @@ public:
+         switch (entry->media) {
+         case M::Sound:
+         case M::Dialogue: {
++            panel.audio = true;
+             if (!app_.transcripts) break;
+             const float now = voice_entry_ == entry ? VoiceSeconds() : -1.0f;
+-            for (const auto& line : app_.transcripts->Transcript(SubtitleOf(*entry), language)) {
+-                if (now >= 0.0f && now >= line.start) panel.current_line = static_cast<int>(panel.lines.size());
+-                panel.lines.push_back(line.text);
++            const std::span<const pt::game::MuseumLine> full = pt::game::MuseumTranscript(entry->id);
++            if (!full.empty()) {
++                std::string_view loaded_id;
++                std::vector<pt::game::SubtitlePlayer::TranscriptLine> loaded;
++                for (const pt::game::MuseumLine& line : full) {
++                    std::string text;
++                    if (!line.subtitle.empty()) {
++                        if (line.subtitle != loaded_id) {
++                            loaded_id = line.subtitle;
++                            loaded = app_.transcripts->Transcript(line.subtitle, language);
++                        }
++                        if (line.subtitle_line >= 0 && line.subtitle_line < static_cast<int>(loaded.size())) text = loaded[line.subtitle_line].text;
++                    } else {
++                        text = std::string(line.original);
++                        if (!line.key.empty()) {
++                            const std::string translated(pt::game::PcText(line.key, language));
++                            text = text.empty() ? translated : text + "\n(" + translated + ")";
++                        }
++                    }
++                    if (text.empty()) continue;
++                    if (now >= 0.0f && now >= line.start) panel.current_line = static_cast<int>(panel.lines.size());
++                    panel.lines.push_back(std::move(text));
++                }
++            } else {
++                for (const auto& line : app_.transcripts->Transcript(SubtitleOf(*entry), language)) {
++                    if (now >= 0.0f && now >= line.start) panel.current_line = static_cast<int>(panel.lines.size());
++                    panel.lines.push_back(line.text);
++                }
+             }
+             if (now >= 0.0f && panel.current_line < 0 && !panel.lines.empty()) panel.current_line = 0;
+             break;
+@@ -2311,7 +2346,7 @@ private:
+         kLoopBrowser, kExtras, kFreecam, kPhotoMode, kStreetWalk, kStreetRestart, kStreetLeave, kLoopLock, kThirdPerson, kSpeedrun, kLiveSplit, kRunMenu, kRunReal, kRunGame, kRunBest,
+         kArchive, kArchiveLock,
+         kVr, kVrMode, kVrFlashlight, kVrTurn,
+-        kFrameLimit,
++        kFrameLimit, kSoundCaptions, kFpsCounter, kMicButton, kPadSensitivity,
+         kLoopFirst = 1000,
+         kRunSplitFirst = 3000,
+         kModFirst = 2000,
+@@ -3188,8 +3223,9 @@ int RunGame(App& app, pt::Vfs& vfs) {
+     std::vector<float> offline_audio;
+     double audio_device_time = 0.0;
+     uint64_t audio_device_frames = 0;
+-    const SDL_Scancode voice_key = app.settings.voice.key.empty() ? SDL_SCANCODE_UNKNOWN : SDL_GetScancodeFromName(app.settings.voice.key.c_str());
++    SDL_Scancode voice_key = app.settings.voice.key.empty() ? SDL_SCANCODE_UNKNOWN : SDL_GetScancodeFromName(app.settings.voice.key.c_str());
+     bool voice_key_down = false;
++    bool voice_triggers_down = false;
+     std::unique_ptr<pt::VoiceRecognizer> recognizer;
+     pt::Microphone microphone;
+     std::string active_microphone_device;
+@@ -3934,6 +3970,13 @@ int RunGame(App& app, pt::Vfs& vfs) {
+             }
+         }
+ 
++        game.GetPlayer().gamepad_sensitivity = app.settings.input.gamepad_sensitivity;
++        game.sound_captions.SetEnabled(app.settings.audio.sound_captions);
++        voice_key = app.settings.voice.key.empty() ? SDL_SCANCODE_UNKNOWN : SDL_GetScancodeFromName(app.settings.voice.key.c_str());
++        const bool both_voice_triggers = (polled.raw_held & (pt::kRawL2 | pt::kRawR2)) == (pt::kRawL2 | pt::kRawR2);
++        if (voice_key != SDL_SCANCODE_UNKNOWN && both_voice_triggers && !voice_triggers_down && game.VoiceListening() && !game.Paused() && !app.microphone_test)
++            game.OnVoiceKeyword("jack");
++        voice_triggers_down = both_voice_triggers;
+         if (app.window && voice_key != SDL_SCANCODE_UNKNOWN) {
+             const bool down = SDL_GetKeyboardState(nullptr)[voice_key];
+             if (down && !voice_key_down && game.VoiceListening() && !game.Paused() && !app.microphone_test) {
+@@ -4142,6 +4185,11 @@ int RunGame(App& app, pt::Vfs& vfs) {
+                 }
+             }
+ #endif
++            if (app.settings.display.fps_counter) {
++                const auto size = ImGui::GetIO().DisplaySize;
++                const auto text = std::format("{:.0f} FPS", ImGui::GetIO().Framerate);
++                ImGui::GetForegroundDrawList()->AddText(ImVec2(std::max(0.0f, size.x - 125.0f), 15), IM_COL32_WHITE, text.c_str());
++            }
+             ImGui::Render();
+         }
+         if (photo_mode) {
+@@ -4265,6 +4313,7 @@ int RunGame(App& app, pt::Vfs& vfs) {
+             view_builder.log_lens_next = !shots.empty();
+             view_builder.Build(view, camera, theater ? static_cast<float>(dt) : static_cast<float>(game.Time() - last_scene_time), lighting,
+                                light_blend);
++            if (theater) theater->theater->ApplyModelLighting(lighting);
+             if (!theater) last_scene_time = game.Time();
+             if (photo_mode) {
+                 ApplyPhotoLens(photo_panel.Settings(), game, camera, lighting);
