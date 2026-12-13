@@ -134,7 +134,7 @@ index 964d13d..48f63a9 100644
 +    partial[cell.y * 32 + cell.x] = vec2(Half(0.25 * (3.0 * t1 + t2)), solid);
  }
 diff --git a/src/engine/core/korean_text.h b/src/engine/core/korean_text.h
-index befbced..aaf02a0 100644
+index befbced..389cfef 100644
 --- a/src/engine/core/korean_text.h
 +++ b/src/engine/core/korean_text.h
 @@ -10,6 +10,31 @@ struct Text { std::string_view key, text; };
@@ -178,6 +178,15 @@ index befbced..aaf02a0 100644
      {"pc_note_microphone_trigger","마이크를 대신할 선택 입력입니다. 키보드와 양쪽 컨트롤러 트리거는 게임이 듣는 동안에만 작동합니다."},
      {"pc_note_microphone_test","마이크와 음성 인식 결과를 테스트합니다."},
      {"pc_fps_limit","프레임 제한"}, {"pc_unlimited","제한 없음"},
+@@ -517,7 +542,7 @@ inline constexpr Text kMenu[] = {
+     {"pc_mic_st_loading","불러오는 중..."}, {"pc_mic_st_nomic","마이크 없음"}, {"pc_mic_st_files","음성 파일 없음"}, {"pc_mic_st_runtime","음성 엔진 오류"}, {"pc_mic_st_cpu","지원되지 않는 CPU"}, {"pc_mic_st_model","음성 모델 오류"}, {"pc_mic_st_silent","소리 없음"},
+     {"pc_mic_err_files","음성 인식 파일이 없습니다. 게임을 다시 설치하거나 복구하세요."}, {"pc_mic_err_runtime","음성 엔진을 불러올 수 없습니다. 원인은 pt.log에서 확인하세요."}, {"pc_mic_err_cpu","이 프로세서는 음성 엔진을 실행할 수 없습니다."}, {"pc_mic_err_model","음성 모델을 불러올 수 없습니다. 원인은 pt.log에서 확인하세요."}, {"pc_mic_err_silent","마이크는 연결됐지만 입력 소리가 감지되지 않습니다. 음소거되어 있지 않은지와 올바른 장치가 선택됐는지 확인하세요."},
+     {"pc_dlssg_multiplier","DLSS 배율"}, {"pc_note_dlssg_multiplier","2배, 3배 또는 4배: 렌더링 프레임 하나당 표시되는 전체 프레임 수입니다. 높은 배율에는 런타임 지원이 필요합니다. 메뉴에서는 프레임 생성이 일시 중지됩니다."}, {"pc_note_dlssg_multiplier_limit","현재 GPU와 프레임 생성 런타임에서는 이 배율을 사용할 수 없습니다."},
+-    {"pc_fps_counter","FPS 표시"}, {"pc_note_fps_counter","오른쪽 위에 프레임 속도를 표시합니다. 프레임 생성 중에는 렌더링 프레임과 표시 프레임을 함께 표시합니다. 예: 30/60. 원본에는 없는 기능입니다."},
++    {"pc_fps_counter","FPS 표시"}, {"pc_note_fps_counter","오른쪽 위에 렌더링 프레임 속도를 표시합니다."},
+     {"pc_fsr_ray_regeneration","FSR 레이 재생성"}, {"pc_note_fsr_rr","AMD FSR 레이 재생성은 FSR 4 업스케일링 전에 패스 트레이싱 조명을 노이즈 제거합니다. 끄면 포트의 노이즈 제거기를 사용합니다. 지원되는 Radeon RX 9000 GPU, DirectX 12 및 Windows 11이 필요합니다."},
+     {"pc_neural_model","뉴럴 모델"}, {"pc_nr_model_small","새 모델(소형)"}, {"pc_nr_model_large","이전 모델(대형)"}, {"pc_note_neural_model","새 모델(소형)은 더 빠르고, 이전 모델(대형)은 더 세밀한 부분을 복원합니다. 모델과 품질은 서로 독립적입니다."},
+     {"pc_neural_quality","뉴럴 품질"}, {"pc_note_neural_quality","성능은 속도를 우선하고, 품질은 렌더링 해상도를, 울트라는 출력 해상도를 사용합니다. 모든 모드는 매 프레임을 처리합니다."},
 diff --git a/src/engine/platform/settings.cpp b/src/engine/platform/settings.cpp
 index e1ff3a5..b19603b 100644
 --- a/src/engine/platform/settings.cpp
@@ -1458,7 +1467,7 @@ index b9b6c20..fbe1e2a 100644
      nazo.ApplyVisuals(NazoId::XMark);
      nazo.ApplyVisuals(NazoId::Hello);
 diff --git a/src/game/game.cpp b/src/game/game.cpp
-index 3b35cd9..afe017d 100644
+index 3b35cd9..783a036 100644
 --- a/src/game/game.cpp
 +++ b/src/game/game.cpp
 @@ -25,7 +25,7 @@ namespace {
@@ -1560,7 +1569,37 @@ index 3b35cd9..afe017d 100644
  void Game::EnableGamePlus() {
      if (!game_plus_) {
          LogInfo("game+: finished flag set (save tag)");
-@@ -1900,7 +1943,7 @@ void Game::PrepareTheaterLoop(int index) {
+@@ -1712,6 +1755,29 @@ void Game::EnableGamePlus() {
+     LogInfo("game+: finish {} counted", finishes_);
+ }
+ 
++void Game::PersistGamePlusFinish() {
++    if (browse_save_suppressed_) {
++        return;
++    }
++    floor_.SetSaveFloorName("f000");
++    SaveFile file;
++    file.options = options_;
++    file.progress.floor = "f000";
++    file.progress.cleared.fill(0);
++    file.progress.photo_word = 0;
++    file.progress.game_plus = game_plus_;
++    file.progress.finishes = finishes_;
++    saved_progress_ = file.progress;
++    last_save_request_ = time_;
++    ++save_io_count_;
++    save_io_loading_ = false;
++    if (!save_store_.Enabled()) {
++        LogInfo("save: game+ finish skipped (no save store, finishes {})", finishes_);
++        return;
++    }
++    OnSaveWritten(save_store_.Save(file));
++}
++
+ void Game::NoteGameFinished() {
+     NoteBrowseReached(kBrowseStreet);
+     if (!game_finished_) {
+@@ -1900,7 +1966,7 @@ void Game::PrepareTheaterLoop(int index) {
      browse_arrived_ = index == 0;
      floor_.SetFloorLevel(loop.previous);
      floor_.ResetLoopCount();
@@ -1569,7 +1608,7 @@ index 3b35cd9..afe017d 100644
      if (index >= 12) nazo_.ForceClear(NazoId::Hello);
      if (index >= 14) nazo_.ForceClear(NazoId::Peephole);
      nazo_.CancelPendingClearSound();
-@@ -1916,7 +1959,7 @@ bool Game::ApplyBrowseReload() {
+@@ -1916,7 +1982,7 @@ bool Game::ApplyBrowseReload() {
      nazo_.ResetAllStates();
      floor_.SetFloorLevel(loop.previous);
      floor_.ResetLoopCount();
@@ -1578,7 +1617,7 @@ index 3b35cd9..afe017d 100644
      if (browse_loop_ >= 12) nazo_.ForceClear(NazoId::Hello);
      if (browse_loop_ >= 14) nazo_.ForceClear(NazoId::Peephole);
      nazo_.CancelPendingClearSound();
-@@ -1942,6 +1985,7 @@ void Game::OnBrowseFloorEntered() {
+@@ -1942,6 +2008,7 @@ void Game::OnBrowseFloorEntered() {
      const auto& loop = kBrowseLoops[browse_loop_];
      floor_.SetFloorLevel(loop.floor);
      floor_.SetLoopCount(loop.pass);
@@ -1586,8 +1625,23 @@ index 3b35cd9..afe017d 100644
      browse_waiting_entry_ = false;
      browse_arrived_ = true;
      if (loop.floor == "f160") {
+@@ -2119,6 +2186,14 @@ void Game::RequestLoad() {
+         saved_progress_ = file->progress;
+         controller_.first_boot = false;
+         LogInfo("save: loaded floor {}", file->progress.floor);
++        if (game_finished_ && !game_plus_ && file->progress.floor == "f120") {
++            LogInfo("game+: recovering missed completed-game save at f120");
++            EnableGamePlus();
++            floor_.SetFloorLevel("f000");
++            floor_.ResetLoopCount();
++            nazo_.ResetAllStates();
++            PersistGamePlusFinish();
++        }
+     } else if (result.status == SaveLoadStatus::Broken) {
+         controller_.first_boot = false;
+         save_dialog_ = SaveDialog{"sys_load_failed_3", SaveDialog::Then::NewSave};
 diff --git a/src/game/game.h b/src/game/game.h
-index 60ec9b4..b2a9b3b 100644
+index 60ec9b4..038d12f 100644
 --- a/src/game/game.h
 +++ b/src/game/game.h
 @@ -32,6 +32,7 @@
@@ -1606,23 +1660,24 @@ index 60ec9b4..b2a9b3b 100644
      ScreenEffects& Effects() { return effects_; }
      ScriptHost& Scripts() { return scripts_; }
      ModLua* ModScripts() { return mod_scripts_.get(); }
-@@ -317,6 +319,7 @@ public:
+@@ -317,6 +319,8 @@ public:
      void NoteGameFinished();
      void OnFloorReached(std::string_view floor, int pass);
      void EnableGamePlus();
++    void PersistGamePlusFinish();
 +    void ReleaseUnusedAssets();
      bool GamePlus() const { return game_plus_; }
      uint32_t Finishes() const { return finishes_; }
      int GamePlusTier() const;
 diff --git a/src/game/game_controller.cpp b/src/game/game_controller.cpp
-index bb46cd6..4ca9727 100644
+index bb46cd6..16844e7 100644
 --- a/src/game/game_controller.cpp
 +++ b/src/game/game_controller.cpp
 @@ -68,6 +68,7 @@ void GameController::FinishEnding() {
      if (current_ == 28 && !game_.BrowseSaveSuppressed()) {
          game_.NoteGameFinished();
          game_.EnableGamePlus();
-+        game_.RequestSave();
++        game_.PersistGamePlusFinish();
      }
      if (current_ == 28) {
          game_.StartPortCredits();
@@ -3144,7 +3199,7 @@ index 41c3e04..902bc2d 100644
          const float total = visible * kThumbWidth + (visible - 1) * kThumbGap;
          const float x = kCanvasWidth * 0.5f - total * 0.5f + slot * (kThumbWidth + kThumbGap);
 diff --git a/src/game/ui/pc_settings.cpp b/src/game/ui/pc_settings.cpp
-index 42d8b01..725ff35 100644
+index 42d8b01..c56108e 100644
 --- a/src/game/ui/pc_settings.cpp
 +++ b/src/game/ui/pc_settings.cpp
 @@ -16,6 +16,80 @@ struct Entry {
@@ -3182,8 +3237,8 @@ index 42d8b01..725ff35 100644
 +    {"pc_note_gamepad_sensitivity", {"Multiplies turn speed after the original stick response. 1 keeps it unchanged."}},
 +    {"pc_sound_captions", {"Sound captions"}},
 +    {"pc_fps_counter", {"FPS counter"}},
-+    {"pc_note_fps_counter", {"Shows the frame rate in the top right corner. With frame generation on it shows the rendered and the shown frame rate, for example 30/60. Not in the original."}},
-+    {"pc_note_sound_captions", {"Shows a short caption for the sounds you need to hear to get on: a baby laughing, a phone ringing, steps behind you. A side hint and a short rumble help find them. Dialogue keeps the options screen's subtitles. Not in the original."}},
++    {"pc_note_fps_counter", {"Shows the rendered frame rate in the top right corner."}},
++    {"pc_note_sound_captions", {"Shows a short caption for the sounds you need to hear to get on: a baby laughing, a phone ringing, steps behind you. Dialogue keeps the options screen's subtitles. Not in the original."}},
 +    {"pc_cap_baby_laugh", {"[A baby laughs]"}},
 +    {"pc_cap_baby_cry", {"[A baby cries]"}},
 +    {"pc_cap_baby_fridge", {"[A baby cries in the fridge]"}},
