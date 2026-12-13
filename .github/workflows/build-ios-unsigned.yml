@@ -268,10 +268,12 @@ jobs:
           
       - name: Apply reviewed source-only iPhone backports
         run: |
-          git fetch --no-tags origin d0679da5b5f43c06ff7bdbfbd32c9a7ae52ef336
-          git show d0679da5b5f43c06ff7bdbfbd32c9a7ae52ef336:ios-backports/selected.patch > selected.patch
+          git fetch --no-tags origin 93021cf6dfd745a85b5fe5301cbe8950313874fe
+          git show 93021cf6dfd745a85b5fe5301cbe8950313874fe:ios-backports/selected.patch > selected.patch
           git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/selected.patch"
           git -C source/build/port-src apply "$GITHUB_WORKSPACE/selected.patch"
+          git show 93021cf6dfd745a85b5fe5301cbe8950313874fe:ios-backports/verify_finish_save.py > verify_finish_save.py
+          python3 verify_finish_save.py source/build/port-src "$(brew --prefix glm)/include"
       - name: Convert public PC port icon for iPhone
         run: |
           ICON_DIR=source/build/port-src/assets/apple/Assets.xcassets/AppIcon.appiconset
