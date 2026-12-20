@@ -225,7 +225,10 @@ enum { W=320, H=180, Count=24 };
             if(kind==PTReal) ++self->_realShown; else ++self->_generatedShown;
         });
     }];
-    [command presentDrawable:drawable atTime:target]; [command commit];
+    // The display link owns the presentation timestamp. Explicitly timing its
+    // drawable raises an assertion; use the command buffer's untimed present.
+    [command presentDrawable:drawable];
+    [command commit];
     if(now-_start>=1) {
         double t=now-_start;
         NSString *mode=_fault ? @"MetalFX error" : !_fx ? @"MetalFX unavailable" : !_switch.on ? @"MetalFX off" : !cadenceOk ? @"MetalFX paused: refresh too low" : @"MetalFX on";
