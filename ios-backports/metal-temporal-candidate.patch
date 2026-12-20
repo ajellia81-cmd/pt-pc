@@ -1,0 +1,815 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 932b7b7..86ade28 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -64,6 +64,12 @@ add_dependencies(pt_engine pt_version)
+ target_include_directories(pt_engine PUBLIC src)
+ target_compile_definitions(pt_engine PUBLIC VK_NO_PROTOTYPES NOMINMAX WIN32_LEAN_AND_MEAN GLM_FORCE_DEPTH_ZERO_TO_ONE GLM_FORCE_RADIANS)
+ target_link_libraries(pt_engine PUBLIC pt_thirdparty SDL3::SDL3-static)
++if(PT_IOS)
++  enable_language(OBJCXX)
++  set_property(TARGET pt_engine PROPERTY OBJCXX_STANDARD 23)
++  target_sources(pt_engine PRIVATE src/engine/render/upscale/ios_metalfx.mm)
++  target_link_libraries(pt_engine PUBLIC "-framework MetalFX")
++endif()
+ if(APPLE)
+   target_sources(pt_engine PRIVATE src/engine/platform/apple_host.m)
+   target_link_libraries(pt_engine PUBLIC PT_MoltenVK whisper)
+diff --git a/src/engine/core/korean_text.h b/src/engine/core/korean_text.h
+index 389cfef..0d24223 100644
+--- a/src/engine/core/korean_text.h
++++ b/src/engine/core/korean_text.h
+@@ -10,6 +10,9 @@ struct Text { std::string_view key, text; };
+ // The option screen itself is game UI, while these labels and the PC extension pages are supplied by the port.
+ // Keep the wording based on the English UI rather than machine-translated platform strings.
+ inline constexpr Text kMenu[] = {
++    {"pc_ios_mfx_no","이 기기 또는 출력 경로에서는 MetalFX를 사용할 수 없습니다."},
++    {"pc_ios_mfx_fail","MetalFX 처리 실패로 원래 해상도를 사용합니다."},
++    {"pc_ios_mfx_help","3D 장면에 MetalFX 업스케일링을 적용합니다."},
+     {"museum_riddle_listen","자, 잘 듣고 움직이지 마세요. 화장실이 급해도 참으세요."},
+     {"museum_riddle_message","방송이 이제 60초밖에 남지 않았지만, 라디오를 듣는 여러분께 전할 말이 있습니다."},
+     {"museum_riddle_sit_tight","그러니 가만히 앉아서 귀를 기울이세요."},
+diff --git a/src/engine/render/renderer.cpp b/src/engine/render/renderer.cpp
+index 43e4154..568bb73 100644
+--- a/src/engine/render/renderer.cpp
++++ b/src/engine/render/renderer.cpp
+@@ -15,6 +15,7 @@
+ #include <utility>
+ 
+ #include "engine/core/log.h"
++#include "engine/core/crash_report.h"
+ #include "engine/render/upscale/streamline.h"
+ #include "engine/render/upscale/streamline.h"
+ #include "engine/render/upscale/upscale.h"
+@@ -78,6 +79,9 @@ bool Renderer::Init(SDL_Window* window, const RendererSettings& settings) {
+         alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         alloc.commandBufferCount = 1;
+         vkAllocateCommandBuffers(ctx_.device, &alloc, &frame.cmd);
++#if PT_IOS
++        if (!vk::Check(vkAllocateCommandBuffers(ctx_.device, &alloc, &frame.resume), "allocate MetalFX resume buffer")) return false;
++#endif
+         VkSemaphoreCreateInfo semaphore_info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+         vkCreateSemaphore(ctx_.device, &semaphore_info, nullptr, &frame.image_available);
+         VkFenceCreateInfo fence_info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+@@ -330,6 +334,8 @@ void Renderer::Resize(uint32_t, uint32_t) {
+ }
+ 
+ bool Renderer::BeginFrame(bool present) {
++    resumed_ = false;
++    external_wait_.semaphore = VK_NULL_HANDLE;
+     ctx_.ReapUploads(false);
+     Frame& frame = frames_[frame_index_];
+     streamline::BeginFrame();
+@@ -424,9 +430,36 @@ void Renderer::Composite(VkCommandBuffer cmd, VkDescriptorSet set, float mode, V
+     vkCmdDraw(cmd, 3, 1, 0, 0);
+ }
+ 
++void Renderer::SplitForMetalFx(VkSemaphore signal, uint64_t value, VkSemaphore wait, uint64_t wait_value) {
++    auto check = [&](VkResult result, const char* where) {
++        ctx_.CheckDeviceLost(result, where);
++        if (!vk::Check(result, where)) FatalError(where, window_ != nullptr);
++    };
++    auto& frame = frames_[frame_index_];
++    check(vkEndCommandBuffer(frame.cmd), "end MetalFX input commands");
++    VkCommandBufferSubmitInfo command{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
++    command.commandBuffer = frame.cmd;
++    VkSemaphoreSubmitInfo ready{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
++    ready.semaphore = signal;
++    ready.value = value;
++    ready.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
++    submit.commandBufferInfoCount = submit.signalSemaphoreInfoCount = 1;
++    submit.pCommandBufferInfos = &command;
++    submit.pSignalSemaphoreInfos = &ready;
++    check(vkQueueSubmit2(ctx_.queue, 1, &submit, VK_NULL_HANDLE), "submit MetalFX inputs");
++    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++    check(vkBeginCommandBuffer(frame.resume, &begin), "begin MetalFX resume commands");
++    resumed_ = true;
++    external_wait_.semaphore = wait;
++    external_wait_.value = wait_value;
++    external_wait_.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++}
++
+ void Renderer::EndFrame(bool draw_ui) {
+     Frame& frame = frames_[frame_index_];
+-    VkCommandBuffer cmd = frame.cmd;
++    VkCommandBuffer cmd = Cmd();
+     vk::ImageBarrier(cmd, scene_color_.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+@@ -567,6 +600,11 @@ void Renderer::EndFrame(bool draw_ui) {
+         submit.signalSemaphoreInfoCount = 1;
+         submit.pSignalSemaphoreInfos = &signal;
+     }
++    VkSemaphoreSubmitInfo waits[2] = {wait, external_wait_};
++    if (external_wait_.semaphore) {
++        submit.waitSemaphoreInfoCount = presenting_ ? 2 : 1;
++        submit.pWaitSemaphoreInfos = waits + (presenting_ ? 0 : 1);
++    }
+     const VkResult submitted = vkQueueSubmit2(ctx_.queue, 1, &submit, frame.in_flight);
+     ctx_.CheckDeviceLost(submitted, "frame submit");
+     final_ready_ = submitted == VK_SUCCESS;
+diff --git a/src/engine/render/renderer.h b/src/engine/render/renderer.h
+index 9bb3b5d..8745858 100644
+--- a/src/engine/render/renderer.h
++++ b/src/engine/render/renderer.h
+@@ -47,7 +47,8 @@ public:
+     bool SaveScreenshot(const std::filesystem::path& path);
+ 
+     vk::Context& Context() { return ctx_; }
+-    VkCommandBuffer Cmd() const { return frames_[frame_index_].cmd; }
++    VkCommandBuffer Cmd() const { return resumed_ ? frames_[frame_index_].resume : frames_[frame_index_].cmd; }
++    void SplitForMetalFx(VkSemaphore signal, uint64_t value, VkSemaphore wait, uint64_t wait_value);
+     const vk::Image& SceneColor() const { return scene_color_; }
+     VkExtent2D RenderExtent() const { return {scene_color_.extent.width, scene_color_.extent.height}; }
+     uint32_t FrameIndex() const { return frame_index_; }
+@@ -72,6 +73,7 @@ private:
+     struct Frame {
+         VkCommandPool pool = VK_NULL_HANDLE;
+         VkCommandBuffer cmd = VK_NULL_HANDLE;
++        VkCommandBuffer resume = VK_NULL_HANDLE;
+         VkSemaphore image_available = VK_NULL_HANDLE;
+         VkFence in_flight = VK_NULL_HANDLE;
+     };
+@@ -93,6 +95,8 @@ private:
+     Frame frames_[kFramesInFlight];
+     uint32_t frame_index_ = 0;
+     uint32_t image_index_ = 0;
++    bool resumed_ = false;
++    VkSemaphoreSubmitInfo external_wait_{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
+     bool swapchain_dirty_ = false;
+     bool imgui_ready_ = false;
+     bool output_ready_ = false;
+diff --git a/src/engine/render/scene_frame.cpp b/src/engine/render/scene_frame.cpp
+index bdff330..dc60754 100644
+--- a/src/engine/render/scene_frame.cpp
++++ b/src/engine/render/scene_frame.cpp
+@@ -2249,13 +2249,19 @@ void SceneRenderer::Render(const Camera& camera, const std::vector<DrawItem>& it
+     const VkExtent2D output = renderer_->RenderExtent();
+     const bool upscaling = BeginUpscaleFrame(output);
+     if (!EnsureTargets(upscaling ? up_.render : output, output, upscaling)) {
+-        return;
++        if (upscale.kind != UpscalerKind::MetalFx || !upscaling) return;
++        up_.external_failed = true;
++        up_.enabled = false;
++        upscale_stats_.active = false;
++        upscale_stats_.error = "MetalFX target allocation failed";
++        if (!EnsureTargets(output, output, false)) return;
+     }
+     FrameSlot& slot = slots_[renderer_->FrameIndex()];
+     textures_->FlushMaterials();
+     textures_->ReportCounts("scene");
+     if (has_last_eye_ && glm::distance(camera.position, last_eye_) > kCameraCutDistance) {
+         adaptation_valid_ = false;
++        up_.reset = true;
+     }
+     last_eye_ = camera.position;
+     has_last_eye_ = true;
+@@ -2427,9 +2433,7 @@ void SceneRenderer::Render(const Camera& camera, const std::vector<DrawItem>& it
+         }
+         Stamp(cmd, 9);
+         if (up_.enabled) {
+-            BeginLabel(cmd, "upscale");
+             RecordUpscale(cmd, dt);
+-            EndLabel(cmd);
+             post_bindings_ = true;
+             BindSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+         }
+diff --git a/src/engine/render/scene_renderer.h b/src/engine/render/scene_renderer.h
+index a58444a..dc9837d 100644
+--- a/src/engine/render/scene_renderer.h
++++ b/src/engine/render/scene_renderer.h
+@@ -345,7 +345,7 @@ private:
+     void RecordDumpCopy(VkCommandBuffer cmd, RenderTarget& target, vk::Buffer& buffer);
+     void RecordEffects(VkCommandBuffer cmd, RenderTarget& output, SceneVfxContext context);
+     void RecordUpscaleInputs(VkCommandBuffer cmd, const ViewSetup& view);
+-    void RecordUpscale(VkCommandBuffer cmd, float dt);
++    void RecordUpscale(VkCommandBuffer& cmd, float dt);
+     void ReadUpscaleTimestamps(FrameSlot& slot);
+ 
+     static constexpr uint32_t kTimestamps = 12;
+@@ -596,6 +596,7 @@ private:
+         glm::vec2 jitter_pixels{0.0f};
+         glm::vec2 jitter_ndc{0.0f};
+         float mip_bias = 0.0f;
++        bool external_failed = false;
+         bool warp_test = false;
+         bool warp_history = false;
+         std::string failed_key;
+diff --git a/src/engine/render/upscale/ios_metalfx.mm b/src/engine/render/upscale/ios_metalfx.mm
+new file mode 100644
+index 0000000..ada0fdb
+--- /dev/null
++++ b/src/engine/render/upscale/ios_metalfx.mm
+@@ -0,0 +1,384 @@
++// Adapted from LoreanXavier P.T. PC Port v1.0.8 (MIT).
++// Apple MetalFX (upscaling.md, Apple MetalFX): the port's temporal upscaler on a Metal command buffer. The renderer runs on
++// MoltenVK, so the scaler's textures are the Vulkan targets' underlying MTLTextures (VK_EXT_metal_objects exports them) and the
++// pass runs between two Vulkan submits of the frame, ordered by one MTLSharedEvent imported into a Vulkan timeline semaphore:
++// the inputs are submitted signaling value v, MetalFX waits v and signals v+1, the resumed command buffer waits v+1.
++// VK_USE_PLATFORM_METAL_EXT must come first: it brings vulkan_metal.h in through volk.h, and the port's other Vulkan
++// translation units do not define it.
++#define VK_USE_PLATFORM_METAL_EXT 1
++
++#import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
++
++#include <volk.h>
++
++#include "engine/render/upscale/frame_generation.h"
++#include "engine/render/upscale/upscale.h"
++
++#include <algorithm>
++#include <atomic>
++#include <format>
++#include <cstdlib>
++
++#include "engine/core/log.h"
++
++#if defined(__APPLE__)
++
++namespace pt {
++namespace {
++
++MTLPixelFormat MetalFormat(VkFormat format) {
++    switch (format) {
++    case VK_FORMAT_R8_UNORM: return MTLPixelFormatR8Unorm;
++    case VK_FORMAT_R16_SFLOAT: return MTLPixelFormatR16Float;
++    case VK_FORMAT_R16G16_SFLOAT: return MTLPixelFormatRG16Float;
++    case VK_FORMAT_R16G16B16A16_SFLOAT: return MTLPixelFormatRGBA16Float;
++    case VK_FORMAT_R32_SFLOAT: return MTLPixelFormatR32Float;
++    case VK_FORMAT_D32_SFLOAT: return MTLPixelFormatDepth32Float;
++    // the swapchain's formats, for the frame interpolation's colour
++    case VK_FORMAT_B8G8R8A8_UNORM: return MTLPixelFormatBGRA8Unorm;
++    case VK_FORMAT_B8G8R8A8_SRGB: return MTLPixelFormatBGRA8Unorm_sRGB;
++    case VK_FORMAT_R8G8B8A8_UNORM: return MTLPixelFormatRGBA8Unorm;
++    case VK_FORMAT_R8G8B8A8_SRGB: return MTLPixelFormatRGBA8Unorm_sRGB;
++    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return MTLPixelFormatBGR10A2Unorm;
++    default: return MTLPixelFormatInvalid;
++    }
++}
++
++const char* MetalFormatName(MTLPixelFormat format) {
++    switch (format) {
++    case MTLPixelFormatR8Unorm: return "R8Unorm";
++    case MTLPixelFormatR16Float: return "R16Float";
++    case MTLPixelFormatRG16Float: return "RG16Float";
++    case MTLPixelFormatRGBA16Float: return "RGBA16Float";
++    case MTLPixelFormatDepth32Float: return "Depth32Float";
++    default: return "?";
++    }
++}
++
++// the texture usages the scaler asks for, against what MoltenVK gave the Vulkan image's MTLTexture
++std::string UsageCheck(id<MTLTexture> texture, MTLTextureUsage wanted, const char* what) {
++    if (!texture) {
++        return std::format("{} is missing", what);
++    }
++    const MTLTextureUsage have = texture.usage;
++    if ((have & wanted) != wanted) {
++        return std::format("{} has usage {:x}, MetalFX wants {:x}", what, static_cast<uint64_t>(have), static_cast<uint64_t>(wanted));
++    }
++    return {};
++}
++
++}  // namespace
++
++class MetalFxBackend final : public UpscaleBackend {
++public:
++    explicit MetalFxBackend(vk::Context& ctx) : ctx_(ctx) {}
++    ~MetalFxBackend() override {
++        Release();
++        Shutdown();
++    }
++
++    UpscalerKind Kind() const override { return UpscalerKind::MetalFx; }
++
++    bool Supported(std::string& reason) override {
++        reason.clear();
++        return true;
++    }
++
++    bool Available(std::string& reason) override {
++        if (!ctx_.metal_objects) { reason = "Metal texture export unavailable"; return false; }
++        if (device_) {
++            reason.clear();
++            return true;
++        }
++        // volk.c is built without VK_USE_PLATFORM_METAL_EXT, so it does not carry this pointer: take it from the driver
++        export_ = reinterpret_cast<PFN_vkExportMetalObjectsEXT>(vkGetDeviceProcAddr(ctx_.device, "vkExportMetalObjectsEXT"));
++        if (!export_) {
++            reason = "the Vulkan driver has no VK_EXT_metal_objects";
++            return false;
++        }
++        @autoreleasepool {
++            VkExportMetalDeviceInfoEXT device_info{VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT};
++            VkExportMetalObjectsInfoEXT objects{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT};
++            objects.pNext = &device_info;
++            export_(ctx_.device, &objects);
++            id<MTLDevice> device = device_info.mtlDevice;
++            if (!device) {
++                reason = "the Vulkan driver would not name its Metal device";
++                return false;
++            }
++            if (![MTLFXTemporalScalerDescriptor supportsDevice:device]) {
++                reason = "this GPU has no MetalFX temporal upscaling (Apple silicon or a supported AMD GPU)";
++                return false;
++            }
++            // one shared event orders the Vulkan input submit and MetalFX: Vulkan signals v, MetalFX waits v. Completion is
++            // reported to a separate, host-signaled Vulkan timeline so the renderer can wait before presenting; the Vulkan
++            // validation layer cannot observe a signal encoded by a Metal command buffer.
++            id<MTLSharedEvent> event = [device newSharedEvent];
++            if (!event) {
++                reason = "Metal would not create a shared event";
++                return false;
++            }
++            VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
++            type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++            type.initialValue = 0;
++            VkImportMetalSharedEventInfoEXT import{VK_STRUCTURE_TYPE_IMPORT_METAL_SHARED_EVENT_INFO_EXT};
++            import.mtlSharedEvent = event;
++            type.pNext = &import;
++            VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++            create.pNext = &type;
++            VkSemaphore input_semaphore = VK_NULL_HANDLE;
++            if (vkCreateSemaphore(ctx_.device, &create, nullptr, &input_semaphore) != VK_SUCCESS) {
++                reason = "the Vulkan timeline semaphore behind the Metal shared event could not be created";
++                return false;
++            }
++            VkSemaphoreTypeCreateInfo completion_type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
++            completion_type.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
++            VkSemaphoreCreateInfo completion_create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++            completion_create.pNext = &completion_type;
++            VkSemaphore completion_semaphore = VK_NULL_HANDLE;
++            if (vkCreateSemaphore(ctx_.device, &completion_create, nullptr, &completion_semaphore) != VK_SUCCESS) {
++                vkDestroySemaphore(ctx_.device, input_semaphore, nullptr);
++                reason = "the Vulkan completion timeline for MetalFX could not be created";
++                return false;
++            }
++            id<MTLCommandQueue> queue = [device newCommandQueue];
++            if (!queue) {
++                vkDestroySemaphore(ctx_.device, input_semaphore, nullptr);
++                vkDestroySemaphore(ctx_.device, completion_semaphore, nullptr);
++                reason = "Metal would not create a command queue";
++                return false;
++            }
++            device_ = device;
++            event_ = event;
++            queue_ = queue;
++            input_semaphore_ = input_semaphore;
++            completion_semaphore_ = completion_semaphore;
++            input_value_ = 0;
++            completion_value_ = 0;
++            reason.clear();
++            return true;
++        }
++    }
++
++    bool Create(VkCommandBuffer, const UpscaleCreate& create) override {
++        @autoreleasepool {
++            const MTLPixelFormat color = MetalFormat(create.color_format);
++            const MTLPixelFormat depth = MTLPixelFormatDepth32Float;
++            const MTLPixelFormat motion = MTLPixelFormatRG16Float;
++            const MTLPixelFormat reactive = MTLPixelFormatR8Unorm;
++            if (color == MTLPixelFormatInvalid) {
++                LogError("metalfx: no Metal pixel format for the colour target ({})", static_cast<int>(create.color_format));
++                return false;
++            }
++            MTLFXTemporalScalerDescriptor* descriptor = [MTLFXTemporalScalerDescriptor new];
++            descriptor.colorTextureFormat = color;
++            descriptor.depthTextureFormat = depth;
++            descriptor.motionTextureFormat = motion;
++            descriptor.outputTextureFormat = color;
++            descriptor.inputWidth = create.render.width;
++            descriptor.inputHeight = create.render.height;
++            descriptor.outputWidth = create.display.width;
++            descriptor.outputHeight = create.display.height;
++            descriptor.autoExposureEnabled = NO;
++            descriptor.inputContentPropertiesEnabled = NO;
++            id<MTLFXTemporalScaler> scaler = [descriptor newTemporalScalerWithDevice:device_];
++            [descriptor release];
++            if (!scaler) {
++                LogError("metalfx: MetalFX would not create the temporal scaler");
++                return false;
++            }
++            temporal_ = scaler;
++            reactive_mask_ = false;
++            // the scaler's own names for the signs, for the log and for the test overrides to flip
++            static const float jitter_sign = [] {
++                const char* e = std::getenv("PT_METALFX_JITTER_SIGN");
++                return e ? static_cast<float>(std::atof(e)) : 1.0f;
++            }();
++            static const float motion_sign = [] {
++                const char* e = std::getenv("PT_METALFX_MOTION_SIGN");
++                return e ? static_cast<float>(std::atof(e)) : 1.0f;
++            }();
++            jitter_sign_ = jitter_sign;
++            motion_sign_ = motion_sign;
++            LogInfo("metalfx: temporal scaler for {}x{} -> {}x{}, reactive mask {}, input usage {:x}/{:x}/{:x}{}, output {:x}",
++                    create.render.width, create.render.height, create.display.width, create.display.height, reactive_mask_ ? "on" : "off",
++                    static_cast<uint64_t>(temporal_.colorTextureUsage), static_cast<uint64_t>(temporal_.depthTextureUsage),
++                    static_cast<uint64_t>(temporal_.motionTextureUsage), reactive_mask_ ? static_cast<uint64_t>(temporal_.reactiveTextureUsage) : 0,
++                    static_cast<uint64_t>(temporal_.outputTextureUsage));
++            return true;
++        }
++    }
++
++    bool Dispatch(const UpscaleDispatch&) override { return false; }
++
++    bool Failed() const override { return failed_.load(); }
++    bool ExternalSubmit() const override { return temporal_ != nullptr; }
++
++    bool ExternalSync(VkSemaphore& signal_semaphore, uint64_t& signal_value, VkSemaphore& wait_semaphore, uint64_t& wait_value) override {
++        if (!input_semaphore_ || !completion_semaphore_ || !temporal_) {
++            return false;
++        }
++        input_value_ += 1;
++        completion_value_ += 1;
++        pending_input_value_ = input_value_;
++        pending_completion_value_ = completion_value_;
++        signal_semaphore = input_semaphore_;
++        signal_value = input_value_;
++        wait_semaphore = completion_semaphore_;
++        wait_value = completion_value_;
++        return true;
++    }
++
++    bool ExternalRun(const UpscaleDispatch& dispatch) override {
++        if (!temporal_ || !queue_) {
++            return false;
++        }
++        @autoreleasepool {
++            const auto export_texture = [&](const UpscaleImage& image) -> id<MTLTexture> {
++                if (!image.Valid()) {
++                    return nil;
++                }
++                VkExportMetalTextureInfoEXT texture_info{VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT};
++                texture_info.image = image.image;
++                // the plane member is a plane aspect: PLANE_0 for a non-multi-planar image, whatever its aspect
++                // (VUID-VkExportMetalObjectsInfoEXT-pNext-06798/-06799)
++                texture_info.plane = VK_IMAGE_ASPECT_PLANE_0_BIT;
++                VkExportMetalObjectsInfoEXT objects{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT};
++                objects.pNext = &texture_info;
++                export_(ctx_.device, &objects);
++                return texture_info.mtlTexture;
++            };
++            id<MTLTexture> color = export_texture(dispatch.color);
++            id<MTLTexture> depth = export_texture(dispatch.depth);
++            id<MTLTexture> motion = export_texture(dispatch.motion);
++            id<MTLTexture> output = export_texture(dispatch.output);
++            id<MTLTexture> reactive = reactive_mask_ ? export_texture(dispatch.reactive) : nil;
++            // the usages are checked once per size: a mismatch is a build-time problem, not a per-frame one
++            if (!usage_checked_ || dispatch.render.width != usage_width_ || dispatch.render.height != usage_height_) {
++                std::string problem;
++                const auto check = [&](id<MTLTexture> texture, MTLTextureUsage wanted, const char* what) {
++                    const std::string note = UsageCheck(texture, wanted, what);
++                    if (!note.empty()) {
++                        if (!problem.empty()) {
++                            problem += "; ";
++                        }
++                        problem += note;
++                    }
++                };
++                check(color, temporal_.colorTextureUsage, "colour");
++                check(depth, temporal_.depthTextureUsage, "depth");
++                check(motion, temporal_.motionTextureUsage, "motion");
++                check(output, temporal_.outputTextureUsage, "output");
++                if (reactive_mask_) {
++                    check(reactive, temporal_.reactiveTextureUsage, "reactive");
++                }
++                if (!problem.empty()) {
++                    LogError("metalfx: {}", problem);
++                    return false;
++                }
++                usage_checked_ = true;
++                usage_width_ = dispatch.render.width;
++                usage_height_ = dispatch.render.height;
++            }
++            temporal_.colorTexture = color;
++            temporal_.depthTexture = depth;
++            temporal_.motionTexture = motion;
++            temporal_.outputTexture = output;
++            temporal_.inputContentWidth = dispatch.render.width;
++            temporal_.inputContentHeight = dispatch.render.height;
++            temporal_.depthReversed = YES;
++            // the colour is pre-exposed by the frame's exposure, as for DLSS (upscaling.md, step 6); MetalFX divides it back
++            temporal_.preExposure = dispatch.pre_exposure;
++            temporal_.reset = dispatch.reset ? YES : NO;
++            // the port's jitter moves the image content by +jitter pixels, the sign the other upscalers take too
++            temporal_.jitterOffsetX = jitter_sign_ * dispatch.jitter.x;
++            temporal_.jitterOffsetY = jitter_sign_ * dispatch.jitter.y;
++            // the vectors are previous minus current in UV units (current to previous), which is MetalFX's convention too
++            temporal_.motionVectorScaleX = motion_sign_ * dispatch.motion_scale.x;
++            temporal_.motionVectorScaleY = motion_sign_ * dispatch.motion_scale.y;
++            if (reactive_mask_) {
++                temporal_.reactiveMaskTexture = reactive;
++            }
++            id<MTLCommandBuffer> command = [queue_ commandBuffer];
++            if (!command) {
++                LogError("metalfx: Metal would not give a command buffer");
++                return false;
++            }
++            [command encodeWaitForEvent:event_ value:pending_input_value_];
++            [temporal_ encodeToCommandBuffer:command];
++            const VkDevice vk_device = ctx_.device;
++            const VkSemaphore vk_semaphore = completion_semaphore_;
++            const uint64_t vk_value = pending_completion_value_;
++            [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++                if (completed.status != MTLCommandBufferStatusCompleted) failed_.store(true);
++                VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
++                signal.semaphore = vk_semaphore;
++                signal.value = vk_value;
++                const VkResult result = vkSignalSemaphore(vk_device, &signal);
++                if (result != VK_SUCCESS) {
++                    LogError("metalfx: host signal for temporal upscaling failed ({})", static_cast<int>(result));
++                }
++            }];
++            [command commit];
++            return true;
++        }
++    }
++
++    void Release() override {
++        @autoreleasepool {
++            if (temporal_) {
++                [temporal_ release];
++                temporal_ = nullptr;
++            }
++            usage_checked_ = false;
++            usage_width_ = usage_height_ = 0;
++        }
++    }
++
++protected:
++    void Shutdown() {
++        @autoreleasepool {
++            if (queue_) {
++                [queue_ release];
++                queue_ = nullptr;
++            }
++            if (event_) {
++                [event_ release];
++                event_ = nullptr;
++            }
++            if (input_semaphore_) {
++                vkDestroySemaphore(ctx_.device, input_semaphore_, nullptr);
++                input_semaphore_ = VK_NULL_HANDLE;
++            }
++            if (completion_semaphore_) {
++                vkDestroySemaphore(ctx_.device, completion_semaphore_, nullptr);
++                completion_semaphore_ = VK_NULL_HANDLE;
++            }
++        }
++    }
++
++    std::atomic<bool> failed_{false};
++    vk::Context& ctx_;
++    PFN_vkExportMetalObjectsEXT export_ = nullptr;
++    id<MTLDevice> device_ = nil;
++    id<MTLSharedEvent> event_ = nil;
++    id<MTLCommandQueue> queue_ = nil;
++    VkSemaphore input_semaphore_ = VK_NULL_HANDLE;
++    VkSemaphore completion_semaphore_ = VK_NULL_HANDLE;
++    id<MTLFXTemporalScaler> temporal_ = nullptr;
++    bool reactive_mask_ = false;
++    bool usage_checked_ = false;
++    uint32_t usage_width_ = 0;
++    uint32_t usage_height_ = 0;
++    uint64_t input_value_ = 0;
++    uint64_t completion_value_ = 0;
++    uint64_t pending_input_value_ = 0;
++    uint64_t pending_completion_value_ = 0;
++    float jitter_sign_ = 1.0f;
++    float motion_sign_ = 1.0f;
++};
++
++std::unique_ptr<UpscaleBackend> CreateIosMetalfxBackend(vk::Context& ctx) { return std::make_unique<MetalFxBackend>(ctx); }
++}
++#endif
+diff --git a/src/engine/render/upscale/scene_upscale.cpp b/src/engine/render/upscale/scene_upscale.cpp
+index 1feade3..a6148df 100644
+--- a/src/engine/render/upscale/scene_upscale.cpp
++++ b/src/engine/render/upscale/scene_upscale.cpp
+@@ -243,6 +243,10 @@ bool SceneRenderer::SetupUpscaler(VkExtent2D output) {
+         upscale_stats_.error.clear();
+         return false;
+     }
++    if (kind == UpscalerKind::MetalFx && (up_.external_failed || (up_.backend && up_.backend->Failed()))) {
++        upscale_stats_.error = "MetalFX failed; using original resolution";
++        return false;
++    }
+     std::string reason;
+     if (!UpscaleHost::Get().Available(kind, reason)) {
+         upscale_stats_.error = reason;
+@@ -440,7 +444,7 @@ void SceneRenderer::RecordUpscaleInputs(VkCommandBuffer cmd, const ViewSetup& vi
+     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.upscale_queries, 1);
+ }
+ 
+-void SceneRenderer::RecordUpscale(VkCommandBuffer cmd, float dt) {
++void SceneRenderer::RecordUpscale(VkCommandBuffer& cmd, float dt) {
+     FrameSlot& slot = slots_[renderer_->FrameIndex()];
+     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.upscale_queries, 2);
+     UseTargets(cmd, {{&exposure_image_, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL}});
+@@ -493,7 +497,20 @@ void SceneRenderer::RecordUpscale(VkCommandBuffer cmd, float dt) {
+             k.reset = d.reset;
+             streamline::SetConstants(k);
+         }
+-        upscaled = up_.backend->Dispatch(d);
++        if (up_.backend->ExternalSubmit()) {
++            VkSemaphore ready{}, done{};
++            uint64_t rv = 0, dv = 0;
++            if (up_.backend->ExternalSync(ready, rv, done, dv) && up_.backend->ExternalRun(d)) {
++                renderer_->SplitForMetalFx(ready, rv, done, dv);
++                cmd = renderer_->Cmd();
++                BindSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
++                upscaled = true;
++            } else {
++                up_.external_failed = true;
++            }
++        } else {
++            upscaled = up_.backend->Dispatch(d);
++        }
+         FrameGeneration* fg = streamline::Active() ? UpscaleHost::Get().DlssFrameGenImpl() : UpscaleHost::Get().FrameGen();
+         if (upscaled && fg && fg->Generating()) {
+             FrameGenPrepare prepare;
+diff --git a/src/engine/render/upscale/upscale.cpp b/src/engine/render/upscale/upscale.cpp
+index 101ab0d..4b47dcc 100644
+--- a/src/engine/render/upscale/upscale.cpp
++++ b/src/engine/render/upscale/upscale.cpp
+@@ -16,6 +16,9 @@
+ #include "engine/render/upscale/upscale_platform.h"
+ 
+ namespace pt {
++#if PT_IOS
++std::unique_ptr<UpscaleBackend> CreateIosMetalfxBackend(vk::Context&);
++#endif
+ namespace {
+ 
+ struct KindInfo {
+@@ -24,7 +27,7 @@ struct KindInfo {
+ };
+ 
+ constexpr KindInfo kKinds[] = {{"Off", "off"},           {"AMD FSR 3", "fsr3"},          {"NVIDIA DLSS", "dlss"},
+-                               {"Intel XeSS", "xess"},    {"Spatial (test)", "spatial"}, {"AMD FSR 4", "fsr4"}};
++                               {"Intel XeSS", "xess"},    {"Spatial (test)", "spatial"}, {"AMD FSR 4", "fsr4"}, {"MetalFX", "metalfx"}};
+ 
+ constexpr const char* kDlssModels[] = {"auto", "k", "l", "m"};
+ constexpr const char* kFrameGens[] = {"off", "fsr3", "dlss"};
+@@ -703,6 +706,9 @@ bool UpscaleHost::Available(UpscalerKind kind, std::string& reason, bool probe)
+     }
+     if (!probed_[i] && !backends_[i]) {
+         switch (kind) {
++#if PT_IOS
++        case UpscalerKind::MetalFx: backends_[i] = CreateIosMetalfxBackend(*ctx_); break;
++#endif
+         case UpscalerKind::Fsr: backends_[i] = CreateFsrBackend(*ctx_, 3); break;
+         case UpscalerKind::Fsr4: backends_[i] = CreateFsrBackend(*ctx_, 4); break;
+         case UpscalerKind::Dlss: backends_[i] = streamline::Active() ? CreateStreamlineDlssBackend(*ctx_) : CreateDlssBackend(*ctx_); break;
+diff --git a/src/engine/render/upscale/upscale.h b/src/engine/render/upscale/upscale.h
+index 8511811..ffdbd3d 100644
+--- a/src/engine/render/upscale/upscale.h
++++ b/src/engine/render/upscale/upscale.h
+@@ -15,7 +15,7 @@ namespace pt {
+ 
+ class FrameGeneration;
+ 
+-enum class UpscalerKind : int { Off = 0, Fsr = 1, Dlss = 2, Xess = 3, Spatial = 4, Fsr4 = 5, Count = 6 };
++enum class UpscalerKind : int { Off = 0, Fsr = 1, Dlss = 2, Xess = 3, Spatial = 4, Fsr4 = 5, MetalFx = 6, Count = 7 };
+ enum class DlssModel : int { Auto = 0, K = 1, L = 2, M = 3, Count = 4 };
+ enum class FrameGenKind : int { Off = 0, Fsr = 1, Dlss = 2, Count = 3 };
+ enum class UpscaleQuality : int { NativeAA = 0, Quality = 1, Balanced = 2, Performance = 3, UltraPerformance = 4, Custom = 5, Count = 6 };
+@@ -115,6 +115,10 @@ public:
+     virtual bool Available(std::string& reason) = 0;
+     virtual bool Create(VkCommandBuffer cmd, const UpscaleCreate& create) = 0;
+     virtual bool Dispatch(const UpscaleDispatch& dispatch) = 0;
++    virtual bool ExternalSubmit() const { return false; }
++    virtual bool ExternalSync(VkSemaphore&, uint64_t&, VkSemaphore&, uint64_t&) { return false; }
++    virtual bool ExternalRun(const UpscaleDispatch&) { return false; }
++    virtual bool Failed() const { return false; }
+     virtual void Release() = 0;
+     virtual float MipBias(float render_over_display) const;
+ };
+diff --git a/src/engine/render/vk_context.cpp b/src/engine/render/vk_context.cpp
+index 527ed49..b1bf1fc 100644
+--- a/src/engine/render/vk_context.cpp
++++ b/src/engine/render/vk_context.cpp
+@@ -1,3 +1,6 @@
++#if PT_IOS
++#define VK_USE_PLATFORM_METAL_EXT 1
++#endif
+ #include "engine/render/vk_context.h"
+ #include "engine/render/ios_pipeline_cache.h"
+ 
+@@ -138,6 +141,12 @@ bool Context::Init(SDL_Window* window, bool validation) {
+         instance_info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+         instance_info.ppEnabledExtensionNames = extensions.data();
+     }
++#if PT_IOS
++    VkExportMetalObjectCreateInfoEXT metal_device{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT};
++    metal_device.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT;
++    metal_device.pNext = instance_info.pNext;
++    instance_info.pNext = &metal_device;
++#endif
+     const VkResult instance_result = creator ? creator->CreateInstance(instance_info, instance) : vkCreateInstance(&instance_info, nullptr, &instance);
+     if (!Check(instance_result, "vkCreateInstance")) {
+         return false;
+@@ -312,6 +321,10 @@ bool Context::Init(SDL_Window* window, bool validation) {
+                 device_extensions.push_back(name);
+             }
+         };
++#if PT_IOS
++        metal_objects = features12.timelineSemaphore && has("VK_EXT_metal_objects");
++        if (metal_objects) add("VK_EXT_metal_objects");
++#endif
+         if (has("VK_KHR_portability_subset")) add("VK_KHR_portability_subset");
+         if (surface && !swapchain_hooks && has(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME)) {
+             add(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+@@ -774,6 +787,15 @@ bool Context::CreateImage(Image& out, VkFormat format, VkExtent3D extent, VkImag
+     info.tiling = VK_IMAGE_TILING_OPTIMAL;
+     info.usage = usage;
+     info.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
++#if PT_IOS
++    VkExportMetalObjectCreateInfoEXT metal_texture{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT};
++    if (metal_objects && layers == 1 && extent.depth == 1 &&
++        (usage & VK_IMAGE_USAGE_SAMPLED_BIT) &&
++        (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT))) {
++        metal_texture.exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT;
++        info.pNext = &metal_texture;
++    }
++#endif
+     VkImageFormatProperties supported{};
+     const VkResult format_result = vkGetPhysicalDeviceImageFormatProperties(physical, format, info.imageType, info.tiling, usage, info.flags, &supported);
+     if (format_result != VK_SUCCESS || !(supported.sampleCounts & info.samples) ||
+diff --git a/src/engine/render/vk_context.h b/src/engine/render/vk_context.h
+index 0928a2d..36e8515 100644
+--- a/src/engine/render/vk_context.h
++++ b/src/engine/render/vk_context.h
+@@ -110,6 +110,7 @@ public:
+     VkPhysicalDeviceVulkan12Properties descriptor_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+     uint32_t max_descriptor_set_descriptors = 0;
+     bool sampler_anisotropy = false;
++    bool metal_objects = false;
+     bool descriptor_update_unused = false;
+     bool memory_budget = false;
+     bool device_fault = false;
+diff --git a/src/game/ui/pc_settings.cpp b/src/game/ui/pc_settings.cpp
+index c56108e..17f6a0d 100644
+--- a/src/game/ui/pc_settings.cpp
++++ b/src/game/ui/pc_settings.cpp
+@@ -16,6 +16,9 @@ struct Entry {
+ };
+ 
+ constexpr Entry kTexts[] = {
++    {"pc_ios_mfx_no", {"MetalFX is unavailable on this device or graphics path."}},
++    {"pc_ios_mfx_fail", {"MetalFX failed; original resolution is in use."}},
++    {"pc_ios_mfx_help", {"Use MetalFX to upscale the 3D scene."}},
+     {"museum_riddle_listen", {"Okay, listen up, and don't you move. Need to take a piss? Hold it."}},
+     {"museum_riddle_message", {"The show's got just sixty seconds to go, but I got a message for all you folks out there in Radio Land."}},
+     {"museum_riddle_sit_tight", {"So sit tight and bend an ear."}},
+diff --git a/src/main.cpp b/src/main.cpp
+index abf99e1..ca26982 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1689,6 +1689,15 @@ public:
+                                app_.options.fps_limit_override ? "pc_note_frame_limit_fixed" : "pc_note_frame_limit");
+         frame_limit.enabled = !app_.options.fps_limit_override;
+         display.rows.push_back(std::move(frame_limit));
++        std::string reason;
++        const auto& metrics = app_.scene.UpscaleStatistics();
++        const bool supported = pt::UpscaleHost::Get().Available(pt::UpscalerKind::MetalFx, reason);
++        const bool failed = metrics.kind == pt::UpscalerKind::MetalFx && !metrics.error.empty();
++        auto metal = Row(kIosMetalFx, "MetalFX", OffOn(),
++                         supported && !failed && app_.scene.upscale.kind == pt::UpscalerKind::MetalFx,
++                         !supported ? "pc_ios_mfx_no" : failed ? "pc_ios_mfx_fail" : "pc_ios_mfx_help");
++        metal.enabled = supported && !failed;
++        display.rows.push_back(std::move(metal));
+ #endif
+         display.rows.push_back(Row(kFocusPause, "pc_focus_pause", OffOn(), s.display.pause_on_focus_loss ? 1 : 0, "pc_note_focus_pause"));
+         display.rows.push_back(Row(kFocusMute, "pc_focus_mute", OffOn(), s.display.mute_in_background ? 1 : 0, "pc_note_focus_mute"));
+@@ -1901,6 +1910,16 @@ public:
+         case kVrTurn:
+             s.vr.turn = std::clamp(value, 0, 1);
+             break;
++#if PT_IOS
++        case kIosMetalFx: {
++            std::string reason;
++            if (value && !pt::UpscaleHost::Get().Available(pt::UpscalerKind::MetalFx, reason)) return;
++            u.kind = value ? pt::UpscalerKind::MetalFx : pt::UpscalerKind::Off;
++            u.quality = pt::UpscaleQuality::Quality;
++            UpscaleToApp(u, s);
++            break;
++        }
++#endif
+         case kFrameLimit:
+             if (!app_.options.fps_limit_override) s.display.fps_limit = value == 1 ? 60 : 30;
+             break;
+@@ -2346,7 +2365,7 @@ private:
+         kLoopBrowser, kExtras, kFreecam, kPhotoMode, kStreetWalk, kStreetRestart, kStreetLeave, kLoopLock, kThirdPerson, kSpeedrun, kLiveSplit, kRunMenu, kRunReal, kRunGame, kRunBest,
+         kArchive, kArchiveLock,
+         kVr, kVrMode, kVrFlashlight, kVrTurn,
+-        kFrameLimit, kSoundCaptions, kFpsCounter, kMicButton, kPadSensitivity,
++        kFrameLimit, kSoundCaptions, kFpsCounter, kMicButton, kPadSensitivity, kIosMetalFx,
+         kLoopFirst = 1000,
+         kRunSplitFirst = 3000,
+         kModFirst = 2000,
