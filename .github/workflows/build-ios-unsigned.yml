@@ -284,6 +284,14 @@ jobs:
           git show 933b2b602edcd854c81cb9c5d09c7cdb4b07a11f:ios-backports/v113-hallway.patch > hallway.patch
           git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/hallway.patch"
           git -C source/build/port-src apply "$GITHUB_WORKSPACE/hallway.patch"
+      - name: Apply optional iPhone graphics paths
+        run: |
+          git fetch --no-tags origin f9ae057183dfa515549529641353cfda73d7068a
+          for patch in metal-temporal-candidate ios-edr-candidate; do
+            git show "f9ae057183dfa515549529641353cfda73d7068a:ios-backports/$patch.patch" > "$patch.patch"
+            git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/$patch.patch"
+            git -C source/build/port-src apply "$GITHUB_WORKSPACE/$patch.patch"
+          done
       - name: Convert public PC port icon for iPhone
         run: |
           ICON_DIR=source/build/port-src/assets/apple/Assets.xcassets/AppIcon.appiconset
@@ -391,7 +399,7 @@ jobs:
           shasum -a 256 package/PT-iPhone-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: pt-iphone-v113-hallway-unlocked
+          name: pt-iphone-metalfx-hdr-test
           path: package/PT-iPhone-unsigned.ipa
           retention-days: 7
           if-no-files-found: error
