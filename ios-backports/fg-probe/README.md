@@ -1,0 +1,7 @@
+# Frame presentation experiment (no game data)
+
+This test is separate from the P.T. IPA. It runs synthetic color, motion, and depth through MetalFX and uses only drawables handed to it by CAMetalDisplayLink. In particular, it never makes a second Vulkan swapchain acquisition or waits for MetalFX on the presentation queue. At high refresh, alternate slots are reserved for real frames even when generation is disabled. An optional midpoint must be ready by its slot's deadline, otherwise the display repeats its last frame. At low refresh, all slots are reserved for real frames. A GPU completion is counted separately from an actual display callback. The toggle and app suspension invalidate pending work.
+
+Device check on iPhone 18 Pro Max (iOS 27): launch, observe actual real and generated rates with the toggle off/on, watch the moving square for skipped or corrupted frames, and check after backgrounding. An approximately 60 real + 60 generated result is the target, not an assumed result. Settings or OS scheduling can restrict ProMotion. Keep the original engine logic tick independent from display cadence in any integration.
+
+Game integration still requires render resource lifetime across Vulkan and Metal, timeline synchronization without presentation waits, camera cut resets, UI composition outside interpolation, EDR format and pacing tests, and a working return to the original swapchain. This test uses small synthetic SDR textures, not the game or HDR. Passing a compile does not prove MetalFX runs on the phone.
