@@ -16,17 +16,21 @@ enum { W=320, H=180, Count=24 };
 @implementation PTProbe {
     PTView *_surface;
     UILabel *_status;
-    UISwitch *_switch;
+    UISegmentedControl *_mode;
+    NSMutableString *_trace;
+    uint64_t _callback;
+    NSUInteger _submittedReal, _submittedGenerated, _noTimestamp;
+    CFTimeInterval _lastCallback;
     CAMetalDisplayLink *_link;
     id<MTLDevice> _gpu;
     id<MTLCommandQueue> _predict, _display;
     id<MTLFXFrameInterpolator> _fx;
-    id<MTLTexture> _frames[Count], _motion[2], _depth, _ready;
+    id<MTLTexture> _frames[Count], _midpoints[Count], _motion[Count], _depth, _ready;
     id<MTLRenderPipelineState> _blitter;
     PTPacer _pacer;
     BOOL _busy, _fault;
     uint64_t _readyId, _epoch;
-    NSUInteger _realShown, _generatedShown, _renderInputs, _generatedDone, _modeRefresh, _displayInFlight;
+    NSUInteger _realShown, _generatedShown, _generatedDone, _modeRefresh, _displayInFlight;
     CFTimeInterval _start, _lastTarget, _rateAccumulator;
     NSUInteger _rateSamples;
 }
@@ -35,21 +39,34 @@ enum { W=320, H=180, Count=24 };
     d.usage=usage; d.storageMode=storage;
     return [_gpu newTextureWithDescriptor:d];
 }
+static int PTLeft(unsigned n) { return 30+4*(int)(n<=12?n:24-n); }
+static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 && y<128; }
+- (id<MTLTexture>)colorAt:(int)left {
+    uint8_t rgba[W*H*4];
+    for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
+        unsigned i=(unsigned)(y*W+x)*4;
+        BOOL box=PTBox(x,y,left);
+        uint8_t c=(x/12+y/12)%2?42:65;
+        rgba[i]=box ? 230 : c; rgba[i+1]=box ? 175 : c;
+        rgba[i+2]=box ? 32 : c; rgba[i+3]=255;
+    }
+    id<MTLTexture> t=[self texture:MTLPixelFormatRGBA8Unorm usage:MTLTextureUsageShaderRead storage:MTLStorageModeShared];
+    if(!t) return nil;
+    [t replaceRegion:MTLRegionMake2D(0,0,W,H) mipmapLevel:0 withBytes:rgba bytesPerRow:W*4];
+    return t;
+}
 - (BOOL)setupTextures {
     MTLRegion region=MTLRegionMake2D(0,0,W,H);
-    uint8_t rgba[W*H*4];
-    for (unsigned n=0;n<Count;++n) {
-        int left=30+4*(n<=12?n:24-n);
-        for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
-            unsigned i=(unsigned)(y*W+x)*4;
-            BOOL box=x>=left && x<left+44 && y>=52 && y<128;
-            uint8_t c=(x/12+y/12)%2?42:65;
-            rgba[i]=box ? 230 : c; rgba[i+1]=box ? 175 : c;
-            rgba[i+2]=box ? 32 : c; rgba[i+3]=255;
-        }
-        _frames[n]=[self texture:MTLPixelFormatRGBA8Unorm usage:MTLTextureUsageShaderRead storage:MTLStorageModeShared];
-        if (!_frames[n]) return NO;
-        [_frames[n] replaceRegion:region mipmapLevel:0 withBytes:rgba bytesPerRow:W*4];
+    for(unsigned n=0;n<Count;++n) {
+        int current=PTLeft(n), previous=PTLeft((n+Count-1)%Count);
+        _frames[n]=[self colorAt:current];
+        _midpoints[n]=[self colorAt:(current+previous)/2];
+        _motion[n]=[self texture:MTLPixelFormatRG16Float usage:MTLTextureUsageShaderRead storage:MTLStorageModeShared];
+        if (!_frames[n] || !_midpoints[n] || !_motion[n]) return NO;
+        uint16_t vectors[W*H*2]={0};
+        for(int y=52;y<128;++y) for(int x=current;x<current+44;++x)
+            vectors[(y*W+x)*2]=(previous>current ? 0x4400 : 0xc400); // current -> previous; background stays zero
+        [_motion[n] replaceRegion:region mipmapLevel:0 withBytes:vectors bytesPerRow:W*4];
     }
     _depth=[self texture:MTLPixelFormatDepth32Float usage:MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget storage:MTLStorageModePrivate];
     if (!_depth) return NO;
@@ -63,17 +80,6 @@ enum { W=320, H=180, Count=24 };
     id<MTLRenderCommandEncoder> clear=[initDepth renderCommandEncoderWithDescriptor:pass];
     if (!clear) return NO;
     [clear endEncoding]; [initDepth commit];
-    for(unsigned dir=0;dir<2;++dir) {
-        _motion[dir]=[self texture:MTLPixelFormatRG16Float usage:MTLTextureUsageShaderRead storage:MTLStorageModeShared];
-        if (!_motion[dir]) return NO;
-        uint16_t vectors[W*H*2];
-        unsigned count=W*H*2;
-        for(unsigned i=0;i<count;i+=2) {
-            vectors[i]=dir?0x4400:0xc400; // +/-4 pixels (half float); synthetic uniform motion
-            vectors[i+1]=0;
-        }
-        [_motion[dir] replaceRegion:region mipmapLevel:0 withBytes:vectors bytesPerRow:W*4];
-    }
     return YES;
 }
 - (BOOL)setupBlit {
@@ -100,9 +106,20 @@ enum { W=320, H=180, Count=24 };
     _status.font=[UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
     _status.backgroundColor=[UIColor colorWithWhite:0 alpha:0.8];
     [self.view addSubview:_status];
-    _switch=[[UISwitch alloc] initWithFrame:CGRectMake(20,168,60,40)];
-    [self.view addSubview:_switch]; _switch.enabled=NO;
-    [_switch addTarget:self action:@selector(toggle) forControlEvents:UIControlEventValueChanged];
+    _trace=[NSMutableString string];
+    _mode=[[UISegmentedControl alloc] initWithItems:@[@"Off",@"Precomputed",@"MetalFX"]];
+    _mode.frame=CGRectMake(20,168,236,36);
+    _mode.backgroundColor=UIColor.systemGray5Color;
+    _mode.selectedSegmentIndex=0;
+    [self.view addSubview:_mode];
+    [_mode setEnabled:NO forSegmentAtIndex:2];
+    [_mode addTarget:self action:@selector(toggle) forControlEvents:UIControlEventValueChanged];
+    UIButton *share=[UIButton buttonWithType:UIButtonTypeSystem];
+    share.frame=CGRectMake(264,168,106,36);
+    share.backgroundColor=UIColor.systemGray5Color;
+    [share setTitle:@"Share trace" forState:UIControlStateNormal];
+    [share addTarget:self action:@selector(shareTrace:) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:share];
     _gpu=MTLCreateSystemDefaultDevice();
     if (!_gpu) { _status.text=@"Metal device unavailable"; return; }
     _predict=[_gpu newCommandQueue]; _display=[_gpu newCommandQueue];
@@ -117,7 +134,7 @@ enum { W=320, H=180, Count=24 };
         }
     }
     _status.text=_fx ? @"Frame generation supported: off" : @"Frame generation unavailable on this GPU/configuration";
-    _switch.enabled=_fx!=nil;
+    [_mode setEnabled:_fx!=nil forSegmentAtIndex:2];
     CAMetalLayer *layer=(CAMetalLayer *)_surface.layer;
     layer.device=_gpu; layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
     _link=[[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
@@ -136,24 +153,49 @@ enum { W=320, H=180, Count=24 };
     if(scale<=0) scale=UIScreen.mainScreen.scale;
     ((CAMetalLayer *)_surface.layer).drawableSize=CGSizeMake(_surface.bounds.size.width*scale,_surface.bounds.size.height*scale);
 }
+- (void)record:(NSString *)event frame:(uint64_t)frame at:(CFTimeInterval)time extra:(NSString *)extra {
+    if (_trace.length>350000) {
+        NSRange newline=[_trace rangeOfString:@"\n" options:0 range:NSMakeRange(70000,_trace.length-70000)];
+        if(newline.location!=NSNotFound) [_trace deleteCharactersInRange:NSMakeRange(0,NSMaxRange(newline))];
+    }
+    [_trace appendFormat:@"%.6f,%llu,%ld,%llu,%llu,%@,%@\n",time,(unsigned long long)_epoch,
+        (long)_mode.selectedSegmentIndex,(unsigned long long)_callback,(unsigned long long)frame,event,extra?:@""];
+}
+- (void)shareTrace:(UIButton *)sender {
+    NSString *csv=[@"time,epoch,mode,callback,frame,event,detail\n" stringByAppendingString:_trace];
+    NSURL *url=[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:@"PT-Frame-Trace.csv"]];
+    if (![csv writeToURL:url atomically:YES encoding:NSUTF8StringEncoding error:NULL]) return;
+    UIActivityViewController *vc=[[UIActivityViewController alloc] initWithActivityItems:@[url] applicationActivities:nil];
+    vc.popoverPresentationController.sourceView=sender;
+    [self presentViewController:vc animated:YES completion:nil];
+}
 - (void)toggle {
     ++_epoch; _ready=nil; _readyId=0; _pacer=(PTPacer){0};
-    _realShown=0; _generatedShown=0; _renderInputs=0; _generatedDone=0; _start=0;
-    _rateAccumulator=0; _lastTarget=0; _rateSamples=0;
+    _realShown=0; _generatedShown=0; _generatedDone=0; _start=0;
+    _rateAccumulator=0; _lastTarget=0; _lastCallback=0; _rateSamples=0;
+    _submittedReal=0; _submittedGenerated=0; _noTimestamp=0;
+    [self record:@"reset" frame:0 at:CACurrentMediaTime() extra:nil];
 }
 - (void)suspend { _link.paused=YES; [self toggle]; }
 - (void)resume { _link.paused=NO; }
 - (void)generate:(uint64_t)next {
-    if (!_switch.on || !_fx || _busy || _ready || _fault || _modeRefresh<90) return;
+    if (_mode.selectedSegmentIndex!=2 || !_fx || _fault) return;
+    if (_busy || _ready) {
+        [self record:@"generation_skip" frame:next at:CACurrentMediaTime() extra:_busy?@"gpu_busy":@"ready_pending"];
+        return;
+    }
     if (@available(iOS 26.0,*)) {
         id<MTLTexture> out=[self texture:MTLPixelFormatRGBA8Unorm usage:MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite storage:MTLStorageModePrivate];
         id<MTLCommandBuffer> command=[_predict commandBuffer];
-        if (!command || !out) return;
+        if (!command || !out) {
+            [self record:@"generation_skip" frame:next at:CACurrentMediaTime() extra:@"allocation"];
+            return;
+        }
         _busy=YES;
         unsigned n=(unsigned)(next%Count);
         _fx.prevColorTexture=_frames[(next-1)%Count];
         _fx.colorTexture=_frames[n]; _fx.outputTexture=out;
-        _fx.depthTexture=_depth; _fx.motionTexture=_motion[n>12 || n==0];
+        _fx.depthTexture=_depth; _fx.motionTexture=_motion[n];
         _fx.motionVectorScaleX=1; _fx.motionVectorScaleY=1;
         _fx.deltaTime=1.f/60.f; _fx.nearPlane=0.05f; _fx.farPlane=100.f;
         _fx.aspectRatio=(float)W/H; _fx.fieldOfView=65;
@@ -162,79 +204,132 @@ enum { W=320, H=180, Count=24 };
         uint64_t epoch=_epoch;
         [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             BOOL ok=cb.status==MTLCommandBufferStatusCompleted;
+            CFTimeInterval done=cb.GPUEndTime;
+            if(done<=0) done=CACurrentMediaTime();
             if(!ok) NSLog(@"Probe interpolation error %@",cb.error);
             dispatch_async(dispatch_get_main_queue(),^{
                 self->_busy=NO;
+                if(epoch!=self->_epoch) return;
+                CFTimeInterval ready=CACurrentMediaTime();
+                [self record:@"gpu_complete" frame:next at:done extra:ok?@"ok":@"error"];
                 if(!ok) {
-                    self->_fault=YES; [self->_switch setOn:NO animated:NO]; self->_switch.enabled=NO;
-                } else if(epoch==self->_epoch) {
+                    self->_fault=YES;
+                    [self->_mode setEnabled:NO forSegmentAtIndex:2];
+                } else {
                     ++self->_generatedDone;
-                    if(next>self->_pacer.real) { self->_ready=out; self->_readyId=next; }
+                    BOOL usable=next>self->_pacer.real && next==self->_pacer.pending;
+                    [self record:@"main_ready" frame:next at:ready extra:usable?@"queued":@"stale"];
+                    if(usable) { self->_ready=out; self->_readyId=next; }
                 }
             });
         }];
+        [self record:@"gpu_submit" frame:next at:CACurrentMediaTime() extra:nil];
         [command commit];
     }
 }
 - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
     (void)link;
     CFTimeInterval now=CACurrentMediaTime(), target=update.targetPresentationTimestamp;
+    ++_callback;
+    [self record:@"callback" frame:_pacer.real+1 at:now extra:
+        [NSString stringWithFormat:@"delta_ms=%.3f deadline=%.6f target=%.6f",
+        _lastCallback?(now-_lastCallback)*1000:0.,update.targetTimestamp,target]];
+    _lastCallback=now;
     if(!_start) _start=now;
     if(_lastTarget && target>_lastTarget && target-_lastTarget<0.1) {
-        _rateAccumulator+=target-_lastTarget; ++_rateSamples;
+        CFTimeInterval dt=target-_lastTarget;
+        _rateAccumulator=_rateSamples?0.85*_rateAccumulator+0.15*dt:dt;
+        ++_rateSamples;
     }
     _lastTarget=target;
-    BOOL on=_switch.on && !_fault && _modeRefresh>=90;
-    const BOOL highCadence=_modeRefresh>=90 && (_rateSamples<10 || _rateAccumulator/_rateSamples<=0.0125);
-    const BOOL cadenceOk=on && highCadence;
-    // At 120 Hz, reserve alternate slots even with interpolation off. At 60 Hz,
-    // every slot is a real frame. Precomputed inputs test timing, not game speed.
+    const BOOL on=_mode.selectedSegmentIndex!=0 && !(_mode.selectedSegmentIndex==2 && _fault);
+    // At low refresh, prioritize real frames on every callback.
+    const BOOL highCadence=_modeRefresh>=90 && (_rateSamples<4 || _rateAccumulator<=0.0125);
+    BOOL cadenceOk=on && highCadence;
     uint64_t next=_pacer.real+1;
-    if (!highCadence) _pacer.tick&=~(uint64_t)1;
-    const BOOL beforeDeadline=update.targetTimestamp>now+0.001;
-    if (_displayInFlight>=2 || !update.drawable) return;
-    PTFrameKind kind=PTNext(&_pacer,next,cadenceOk?_readyId:0,beforeDeadline);
-    id<MTLTexture> src=nil;
-    if(kind==PTReal) {
-        src=_frames[_pacer.real%Count]; ++_renderInputs;
-        if(_readyId<=_pacer.real) { _ready=nil; _readyId=0; }
-        if(cadenceOk) [self generate:_pacer.real+1];
-    } else if(kind==PTGenerated) {
-        src=_ready; _ready=nil; _readyId=0;
-    }
-    if(!src) return;
+    BOOL conceptualMid=(_pacer.tick&1) && _pacer.pending==next;
+    BOOL beforeDeadline=CACurrentMediaTime()<update.targetTimestamp;
+    // At high refresh reserve alternate slots even when the mode is Off.
+    if(!highCadence) _pacer.tick&=~(uint64_t)1;
     id<CAMetalDrawable> drawable=update.drawable;
-    id<MTLCommandBuffer> command=[_display commandBuffer];
-    if (!command) return;
-    MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
-    pass.colorAttachments[0].texture=drawable.texture;
-    pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
-    pass.colorAttachments[0].storeAction=MTLStoreActionStore;
-    id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
-    if (!enc) return;
-    [enc setRenderPipelineState:_blitter]; [enc setFragmentTexture:src atIndex:0];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
-    ++_displayInFlight; uint64_t epoch=_epoch;
-    [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-        (void)cb; dispatch_async(dispatch_get_main_queue(),^{ --self->_displayInFlight; });
-    }];
-    [drawable addPresentedHandler:^(id<MTLDrawable> d) {
-        if (d.presentedTime<=0) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if(self->_epoch!=epoch) return;
-            if(kind==PTReal) ++self->_realShown; else ++self->_generatedShown;
-        });
-    }];
-    // The display link owns the presentation timestamp. Explicitly timing its
-    // drawable raises an assertion; use the command buffer's untimed present.
-    [command presentDrawable:drawable];
-    [command commit];
+    if(_displayInFlight>=2 || !drawable) {
+        [self record:@"skip" frame:next at:now extra:drawable?@"display_busy":@"no_drawable"];
+        return;
+    }
+    PTPacer proposed=_pacer;
+    uint64_t candidate=cadenceOk?(_mode.selectedSegmentIndex==1?next:_readyId):0;
+    PTFrameKind kind=PTNext(&proposed,next,candidate,beforeDeadline);
+    if(kind==PTSkip) {
+        _pacer=proposed;
+        [self record:@"skip" frame:next at:now extra:!on?@"off_slot":!beforeDeadline?@"deadline":candidate!=next?@"not_ready":@"no_midpoint_slot"];
+    }
+    BOOL repeat=kind==PTSkip && cadenceOk && conceptualMid && beforeDeadline && _pacer.real>0;
+    id<MTLTexture> src=kind==PTReal?_frames[proposed.real%Count]:
+        kind==PTGenerated?(_mode.selectedSegmentIndex==1?_midpoints[next%Count]:_ready):
+        repeat?_frames[_pacer.real%Count]:nil;
+    if(src) {
+        id<MTLCommandBuffer> command=[_display commandBuffer];
+        MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture=drawable.texture;
+        pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc=[command renderCommandEncoderWithDescriptor:pass];
+        if(!enc) {
+            [self record:@"skip" frame:next at:CACurrentMediaTime() extra:@"encoder"];
+            return;
+        }
+        [enc setRenderPipelineState:_blitter]; [enc setFragmentTexture:src atIndex:0];
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [enc endEncoding];
+        if(kind==PTGenerated && CACurrentMediaTime()>=update.targetTimestamp) {
+            _pacer=proposed;
+            [self record:@"skip" frame:next at:CACurrentMediaTime() extra:@"deadline_after_encode"];
+            return;
+        }
+        _pacer=proposed;
+        if(kind==PTReal) {
+            ++_submittedReal;
+            if(_readyId<=_pacer.real) { _ready=nil; _readyId=0; }
+        } else if(kind==PTGenerated) {
+            ++_submittedGenerated;
+            _ready=nil; _readyId=0;
+        }
+        ++_displayInFlight;
+        uint64_t epoch=_epoch, sequence=_callback, frame=repeat?_pacer.real:next;
+        NSString *type=kind==PTReal?@"real":kind==PTGenerated?@"midpoint":@"repeat";
+        NSString *detail=[NSString stringWithFormat:@"%@ slot=%llu",type,(unsigned long long)sequence];
+        [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+            BOOL ok=cb.status==MTLCommandBufferStatusCompleted;
+            CFTimeInterval t=CACurrentMediaTime();
+            dispatch_async(dispatch_get_main_queue(),^{
+                --self->_displayInFlight;
+                if(self->_epoch==epoch) [self record:ok?@"draw_gpu_done":@"draw_gpu_error" frame:frame at:t extra:detail];
+            });
+        }];
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+            CFTimeInterval shown=d.presentedTime, callbackTime=CACurrentMediaTime();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if(self->_epoch!=epoch) return;
+                [self record:@"presented_callback" frame:frame at:callbackTime extra:
+                    [NSString stringWithFormat:@"%@ presented=%.6f",detail,shown]];
+                if(shown<=0) { ++self->_noTimestamp; return; }
+                if(kind==PTReal) ++self->_realShown; else if(kind==PTGenerated) ++self->_generatedShown;
+            });
+        }];
+        CFTimeInterval submit=CACurrentMediaTime();
+        [command commit];
+        [drawable present];  // CAMetalDisplayLink owns timing.
+        [self record:@"drawable_submit" frame:frame at:submit extra:detail];
+        if(kind==PTReal && cadenceOk) [self generate:_pacer.real+1];
+    }
     if(now-_start>=1) {
         double t=now-_start;
-        NSString *mode=_fault ? @"MetalFX error" : !_fx ? @"MetalFX unavailable" : !_switch.on ? @"MetalFX off" : !cadenceOk ? @"MetalFX paused: refresh too low" : @"MetalFX on";
-        _status.text=[NSString stringWithFormat:@"%@ · screen max %lu Hz\nInput %.0f/s · generated GPU %.0f/s\nActual present: real %.0f/s · generated %.0f/s",mode,(unsigned long)_modeRefresh,_renderInputs/t,_generatedDone/t,_realShown/t,_generatedShown/t];
-        _start=now; _renderInputs=0; _generatedDone=0; _realShown=0; _generatedShown=0;
-        _rateAccumulator=0; _rateSamples=0;
+        NSString *mode=_fault?@"MetalFX error":_mode.selectedSegmentIndex==2?@"MetalFX":
+            _mode.selectedSegmentIndex==1?@"Precomputed":@"Off";
+        _status.text=[NSString stringWithFormat:@"%@ | callback ~%.0f Hz | panel max %lu\nGPU generated %.0f/s | submitted %.0f real + %.0f mid/s\nActual present: %.0f real + %.0f mid/s | no timestamp %lu",mode,
+            _rateAccumulator>0?1./_rateAccumulator:0.,(unsigned long)_modeRefresh,_generatedDone/t,
+            _submittedReal/t,_submittedGenerated/t,_realShown/t,_generatedShown/t,(unsigned long)_noTimestamp];
+        _start=now; _generatedDone=0; _realShown=0; _generatedShown=0;
+        _submittedReal=0; _submittedGenerated=0; _noTimestamp=0;
     }
 }
 @end
