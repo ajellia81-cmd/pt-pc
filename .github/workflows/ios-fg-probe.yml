@@ -17,6 +17,10 @@ jobs:
           /tmp/pt-pacer-test
       - name: Build iPhoneOS arm64 test app
         run: |
+          for candidate in /Applications/Xcode_26*.app; do
+            if [ -d "$candidate/Contents/Developer" ]; then export DEVELOPER_DIR="$candidate/Contents/Developer"; fi
+          done
+          test -n "${DEVELOPER_DIR:-}"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           mkdir -p package/Payload/PTFrameProbe.app
