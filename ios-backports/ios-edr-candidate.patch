@@ -1,0 +1,350 @@
+diff --git a/shaders/composite.frag b/shaders/composite.frag
+index 669c207..ccbc644 100644
+--- a/shaders/composite.frag
++++ b/shaders/composite.frag
+@@ -34,7 +34,14 @@ void main() {
+             vec3 noise = clamp(textureLod(grain_noise, 3.0 * (params.grain_offset.xy + grain_uv), log2(1536.0 / 1080.0)).rgb, 0.0, 1.0);
+             color = mix(color, noise, alpha);
+         }
+-        out_color = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0 / params.brightness)), 1.0);
++        vec3 sdr = pow(clamp(color, 0.0, 1.0), vec3(1.0 / params.brightness));
++        if (params.pad > 0.0) {
++            vec3 linear = mix(sdr / 12.92, pow((sdr + 0.055) / 1.055, vec3(2.4)), greaterThan(sdr, vec3(0.04045)));
++            linear += clamp((color - 1.0) * 2.0, 0.0, 1.0) * (params.pad - 1.0);
++            out_color = vec4(linear, 1.0);
++        } else {
++            out_color = vec4(sdr, 1.0);
++        }
+         return;
+     }
+     out_color = vec4(mix(color, params.fade.rgb, params.fade.a), 1.0);
+diff --git a/shaders/screen_fx.frag b/shaders/screen_fx.frag
+index 35ad849..a834306 100644
+--- a/shaders/screen_fx.frag
++++ b/shaders/screen_fx.frag
+@@ -50,5 +50,13 @@ void main() {
+     vec3 seed = fract(vec3(gl_FragCoord.xyx) * vec3(0.1031, 0.1030, 0.0973));
+     seed += dot(seed, seed.yxz + 33.33);
+     float noise = fract((seed.x + seed.y) * seed.z) - 0.5;
+-    out_color = vec4(clamp(color + noise / 255.0, 0.0, 1.0), 1.0);
++    color = clamp(color + noise / 255.0, 0.0, 1.0);
++    if (pass.f1.y > 0.5) {
++        vec3 scene = max(Img(IMG_HDR, SMP_LINEAR_CLAMP, in_uv).rgb * pass.f1.z, vec3(0.0));
++        if (!any(isnan(scene)) && !any(isinf(scene))) {
++            vec3 excess = max(scene - 1.0, vec3(0.0));
++            color += 0.5 * (excess / (1.0 + excess)) * smoothstep(vec3(0.75), vec3(1.0), color);
++        }
++    }
++    out_color = vec4(color, 1.0);
+ }
+diff --git a/src/engine/core/korean_text.h b/src/engine/core/korean_text.h
+index 0d24223..16a9220 100644
+--- a/src/engine/core/korean_text.h
++++ b/src/engine/core/korean_text.h
+@@ -10,6 +10,9 @@ struct Text { std::string_view key, text; };
+ // The option screen itself is game UI, while these labels and the PC extension pages are supplied by the port.
+ // Keep the wording based on the English UI rather than machine-translated platform strings.
+ inline constexpr Text kMenu[] = {
++    {"pc_ios_hdr_note","지원 화면에서 밝은 부분의 범위를 넓힙니다. 재시작이 필요합니다."},
++    {"pc_ios_hdr_pending","재시작하면 적용됩니다. 지금은 이전 출력 모드를 사용 중입니다."},
++    {"pc_ios_hdr_no","이 기기 또는 출력 경로에서는 HDR을 사용할 수 없습니다."},
+     {"pc_ios_mfx_no","이 기기 또는 출력 경로에서는 MetalFX를 사용할 수 없습니다."},
+     {"pc_ios_mfx_fail","MetalFX 처리 실패로 원래 해상도를 사용합니다."},
+     {"pc_ios_mfx_help","3D 장면에 MetalFX 업스케일링을 적용합니다."},
+diff --git a/src/engine/platform/apple_host.h b/src/engine/platform/apple_host.h
+index 6dd5e01..dbabfeb 100644
+--- a/src/engine/platform/apple_host.h
++++ b/src/engine/platform/apple_host.h
+@@ -5,6 +5,7 @@ extern "C" {
+ #endif
+ // iOS foreground state, including system permission dialogs that remove focus.
+ bool pt_apple_is_active(void);
++float pt_apple_edr_headroom(bool potential);
+ bool pt_apple_allow_recording_haptics(void);
+ void pt_apple_exit_application(void);
+ // OS-reported thermal pressure, not a temperature measurement. Static string.
+diff --git a/src/engine/platform/apple_host.m b/src/engine/platform/apple_host.m
+index 4867596..3a60338 100644
+--- a/src/engine/platform/apple_host.m
++++ b/src/engine/platform/apple_host.m
+@@ -6,6 +6,15 @@
+ #import <AVFAudio/AVFAudio.h>
+ #include <stdlib.h>
+ 
++float pt_apple_edr_headroom(bool potential) {
++    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
++        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState == UISceneActivationStateBackground) continue;
++        UIScreen *screen = ((UIWindowScene *)scene).screen;
++        if (@available(iOS 16.0, *)) return potential ? screen.potentialEDRHeadroom : screen.currentEDRHeadroom;
++    }
++    return 1.0f;
++}
++
+ void pt_apple_exit_application(void) {
+     // Closing SDL's window alone leaves a black guest scene in LiveContainer.
+     // Ask UIKit to discard that scene, then terminate if the host keeps it alive.
+diff --git a/src/engine/platform/settings.cpp b/src/engine/platform/settings.cpp
+index b19603b..d312ac3 100644
+--- a/src/engine/platform/settings.cpp
++++ b/src/engine/platform/settings.cpp
+@@ -110,6 +110,7 @@ bool LoadAppSettings(const std::filesystem::path& path, AppSettings& out) {
+     Read(v, "voice.key", out.voice.key);
+     Read(v, "audio.sound_captions", out.audio.sound_captions);
+     Read(v, "display.fps_counter", out.display.fps_counter);
++    Read(v, "display.ios_hdr", out.display.ios_hdr);
+     Read(v, "input.gamepad_sensitivity", out.input.gamepad_sensitivity);
+     out.input.gamepad_sensitivity = std::clamp(out.input.gamepad_sensitivity, 0.1f, 5.0f);
+     Read(v, "upscaling.upscaler", out.upscaling.upscaler);
+@@ -205,6 +206,7 @@ bool SaveAppSettings(const std::filesystem::path& path, const AppSettings& s) {
+     std::ostringstream text;
+     text << "; P.T. port settings. The in-game options (brightness, subtitles, camera inversion) live in the save data.\n\n"
+          << "[display]\n"
++         << "ios_hdr = " << s.display.ios_hdr << "\n"
+          << "fps_counter = " << s.display.fps_counter << "\n"
+          << "width = " << s.display.width << "\n"
+          << "height = " << s.display.height << "\n"
+diff --git a/src/engine/platform/settings.h b/src/engine/platform/settings.h
+index 73b9482..a68b400 100644
+--- a/src/engine/platform/settings.h
++++ b/src/engine/platform/settings.h
+@@ -22,6 +22,7 @@ struct AppSettings {
+ #endif
+         int letterbox = 0;
+         bool fps_counter = false;
++        bool ios_hdr = false;
+     } display;
+     struct Input {
+         float mouse_sensitivity = 1.0f;
+diff --git a/src/engine/render/renderer.cpp b/src/engine/render/renderer.cpp
+index 568bb73..35e7dc1 100644
+--- a/src/engine/render/renderer.cpp
++++ b/src/engine/render/renderer.cpp
+@@ -16,6 +16,9 @@
+ 
+ #include "engine/core/log.h"
+ #include "engine/core/crash_report.h"
++#if PT_IOS
++#include "engine/platform/apple_host.h"
++#endif
+ #include "engine/render/upscale/streamline.h"
+ #include "engine/render/upscale/streamline.h"
+ #include "engine/render/upscale/upscale.h"
+@@ -144,7 +147,7 @@ bool Renderer::InitImGui(SDL_Window* window) {
+ 
+ bool Renderer::CreateTargets(uint32_t width, uint32_t height) {
+     const VkExtent3D extent{width, height, 1};
+-    if (!ctx_.CreateImage(scene_color_, kSceneColorFormat, extent,
++    if (!ctx_.CreateImage(scene_color_, SceneColorFormat(), extent,
+                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+         return false;
+     }
+@@ -424,7 +427,11 @@ void Renderer::Composite(VkCommandBuffer cmd, VkDescriptorSet set, float mode, V
+     const float brightness = std::clamp(brightness_override_ > 0.0f ? brightness_override_ : output_brightness, 0.1f, 4.0f);
+     /* The grain tiles three times across the original 16:9 frame; scaling by the window's width in 16:9 frames keeps the grain texel size on ultrawide. */
+     const float across = extent.height ? (static_cast<float>(extent.width) / static_cast<float>(extent.height)) / (16.0f / 9.0f) : 1.0f;
+-    const float push[16] = {exposure, brightness, mode, 0.0f, fade[0], fade[1], fade[2], fade[3],
++    float headroom = 0.0f;
++#if PT_IOS
++    if (HdrActive()) headroom = std::clamp(pt_apple_edr_headroom(false), 1.0f, 4.0f);
++#endif
++    const float push[16] = {exposure, brightness, mode, headroom, fade[0], fade[1], fade[2], fade[3],
+                             grain[0], grain[1], grain[2], grain[3], grain_offset[0], grain_offset[1], across, 0.0f};
+     vkCmdPushConstants(cmd, composite_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
+     vkCmdDraw(cmd, 3, 1, 0, 0);
+diff --git a/src/engine/render/renderer.h b/src/engine/render/renderer.h
+index 8745858..f4c23cf 100644
+--- a/src/engine/render/renderer.h
++++ b/src/engine/render/renderer.h
+@@ -53,6 +53,8 @@ public:
+     VkExtent2D RenderExtent() const { return {scene_color_.extent.width, scene_color_.extent.height}; }
+     uint32_t FrameIndex() const { return frame_index_; }
+     static constexpr uint32_t kFramesInFlight = 2;
++    bool HdrActive() const { return ctx_.swapchain.hdr; }
++    VkFormat SceneColorFormat() const { return HdrActive() ? VK_FORMAT_R16G16B16A16_SFLOAT : kSceneColorFormat; }
+     static constexpr VkFormat kSceneColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+ 
+     float exposure = 1.0f;
+diff --git a/src/engine/render/scene_post.cpp b/src/engine/render/scene_post.cpp
+index 19dd1a8..1cace64 100644
+--- a/src/engine/render/scene_post.cpp
++++ b/src/engine/render/scene_post.cpp
+@@ -226,7 +226,7 @@ void SceneRenderer::RecordPost(VkCommandBuffer cmd, const SceneLighting& lightin
+     const bool grain = toggles.film_grain && screen.film_grain && lighting.valid;
+     const bool distortion = toggles.distortion && screen.screen_distortion && lighting.valid;
+     push.f0 = glm::vec4(distortion ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f);
+-    push.f1 = glm::vec4(graphics.clarity, 0.0f, 0.0f, 0.0f);
++    push.f1 = glm::vec4(graphics.clarity, renderer_->HdrActive() ? 1.0f : 0.0f, lighting.valid ? 1.0f : renderer_->exposure, 0.0f);
+     Fullscreen(cmd, screen_fx_, push);
+     renderer_->grain[0] = grain ? 1.0f : 0.0f;
+     renderer_->grain[1] = screen.grain_alt ? 1.0f : 0.0f;
+@@ -235,7 +235,7 @@ void SceneRenderer::RecordPost(VkCommandBuffer cmd, const SceneLighting& lightin
+     renderer_->grain_offset[1] = screen.grain_offset.y;
+     if (vfx_filter && vr_eye_ < 0) {
+         SceneFilterContext context = FilterContext(cmd, 2u);
+-        context.color_format = Renderer::kSceneColorFormat;
++        context.color_format = renderer_->SceneColorFormat();
+         vfx_filter(context);
+         BindSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+     }
+diff --git a/src/engine/render/scene_renderer.cpp b/src/engine/render/scene_renderer.cpp
+index c4bb4a9..cbb5730 100644
+--- a/src/engine/render/scene_renderer.cpp
++++ b/src/engine/render/scene_renderer.cpp
+@@ -406,7 +406,7 @@ bool SceneRenderer::CreatePipelines() {
+     post.fragment = "banding.frag";
+     banding_ = CreateGraphicsPipeline(device_, post);
+     post.fragment = "screen_fx.frag";
+-    post.colors = {Renderer::kSceneColorFormat};
++    post.colors = {renderer_->SceneColorFormat()};
+     screen_fx_ = CreateGraphicsPipeline(device_, post);
+     post.fragment = "debug.frag";
+     debug_ = CreateGraphicsPipeline(device_, post);
+diff --git a/src/engine/render/vk_context.cpp b/src/engine/render/vk_context.cpp
+index b1bf1fc..4486552 100644
+--- a/src/engine/render/vk_context.cpp
++++ b/src/engine/render/vk_context.cpp
+@@ -18,6 +18,7 @@
+ #include "engine/core/log.h"
+ #ifdef PT_APPLE
+ #include "engine/platform/apple_vulkan.h"
++#include "engine/platform/apple_host.h"
+ #endif
+ 
+ namespace pt {
+@@ -125,6 +126,12 @@ bool Context::Init(SDL_Window* window, bool validation) {
+     if (portability && std::none_of(extensions.begin(), extensions.end(), [](const char* e) { return std::strcmp(e, "VK_KHR_portability_enumeration") == 0; }))
+         extensions.push_back("VK_KHR_portability_enumeration");
+ 
++#if PT_IOS
++    constexpr const char* color_ext = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;
++    if (std::any_of(instance_extensions.begin(), instance_extensions.end(), [&](const auto& x) { return std::strcmp(x.extensionName, color_ext) == 0; })
++        && std::none_of(extensions.begin(), extensions.end(), [&](auto x) { return std::strcmp(x, color_ext) == 0; }))
++        extensions.push_back(color_ext);
++#endif
+     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+     app.pApplicationName = "pt-port";
+     app.pEngineName = "pt-port";
+@@ -473,6 +480,18 @@ bool Context::CreateSwapchain(uint32_t width, uint32_t height, bool vsync) {
+             break;
+         }
+     }
++    bool hdr = false;
++#if PT_IOS
++    const auto edr = std::find_if(formats.begin(), formats.end(), [](const auto& f) {
++        return f.format == VK_FORMAT_R16G16B16A16_SFLOAT && f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT;
++    });
++    ios_hdr_supported = edr != formats.end() && pt_apple_edr_headroom(true) > 1.0f;
++    if (swapchain.handle ? swapchain.hdr : want_ios_hdr && ios_hdr_supported) {
++        if (edr == formats.end()) return false;
++        chosen = *edr;
++        hdr = true;
++    }
++#endif
+     uint32_t mode_count = 0;
+     vkGetPhysicalDeviceSurfacePresentModesKHR(physical, surface, &mode_count, nullptr);
+     std::vector<VkPresentModeKHR> modes(mode_count);
+@@ -533,6 +552,13 @@ bool Context::CreateSwapchain(uint32_t width, uint32_t height, bool vsync) {
+         swapchain_owner_ = swapchain_hooks;
+     } else {
+         if (!Check(vkCreateSwapchainKHR(device, &info, nullptr, &handle), "vkCreateSwapchainKHR")) {
++            if (hdr && !swapchain.handle) {
++                want_ios_hdr = false;
++                LogWarn("HDR swapchain rejected; trying SDR");
++                const bool recovered = CreateSwapchain(width, height, vsync);
++                ios_hdr_supported = false;
++                return recovered;
++            }
+             return false;
+         }
+         DestroySwapchain();
+@@ -542,6 +568,8 @@ bool Context::CreateSwapchain(uint32_t width, uint32_t height, bool vsync) {
+     OpenPresentTrace();
+     ResetDisplayTiming("swapchain");
+     swapchain.format = chosen.format;
++    swapchain.hdr = hdr;
++    LogInfo("display output: {}", hdr ? "HDR EDR" : "SDR");
+     swapchain.extent = extent;
+     swapchain.min_image_count = image_count;
+     uint32_t count = 0;
+diff --git a/src/engine/render/vk_context.h b/src/engine/render/vk_context.h
+index 36e8515..9844ffb 100644
+--- a/src/engine/render/vk_context.h
++++ b/src/engine/render/vk_context.h
+@@ -45,6 +45,7 @@ public:
+ };
+ 
+ struct Swapchain {
++    bool hdr = false;
+     VkSwapchainKHR handle = VK_NULL_HANDLE;
+     VkFormat format = VK_FORMAT_UNDEFINED;
+     VkExtent2D extent{};
+@@ -110,6 +111,8 @@ public:
+     VkPhysicalDeviceVulkan12Properties descriptor_properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+     uint32_t max_descriptor_set_descriptors = 0;
+     bool sampler_anisotropy = false;
++    bool want_ios_hdr = false;
++    bool ios_hdr_supported = false;
+     bool metal_objects = false;
+     bool descriptor_update_unused = false;
+     bool memory_budget = false;
+diff --git a/src/game/ui/pc_settings.cpp b/src/game/ui/pc_settings.cpp
+index 17f6a0d..1106be2 100644
+--- a/src/game/ui/pc_settings.cpp
++++ b/src/game/ui/pc_settings.cpp
+@@ -16,6 +16,9 @@ struct Entry {
+ };
+ 
+ constexpr Entry kTexts[] = {
++    {"pc_ios_hdr_note", {"Extends highlights on supported displays. Restart required."}},
++    {"pc_ios_hdr_pending", {"Restart to apply. The previous output mode is still active."}},
++    {"pc_ios_hdr_no", {"HDR is unavailable on this device or output path."}},
+     {"pc_ios_mfx_no", {"MetalFX is unavailable on this device or graphics path."}},
+     {"pc_ios_mfx_fail", {"MetalFX failed; original resolution is in use."}},
+     {"pc_ios_mfx_help", {"Use MetalFX to upscale the 3D scene."}},
+diff --git a/src/main.cpp b/src/main.cpp
+index ca26982..f55905e 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1698,6 +1698,12 @@ public:
+                          !supported ? "pc_ios_mfx_no" : failed ? "pc_ios_mfx_fail" : "pc_ios_mfx_help");
+         metal.enabled = supported && !failed;
+         display.rows.push_back(std::move(metal));
++        const bool supported_hdr = app_.renderer.Context().ios_hdr_supported;
++        const bool pending_hdr = s.display.ios_hdr != app_.renderer.HdrActive();
++        auto hdr = Row(kIosHdr, "HDR", OffOn(), supported_hdr && s.display.ios_hdr,
++                       !supported_hdr ? "pc_ios_hdr_no" : pending_hdr ? "pc_ios_hdr_pending" : "pc_ios_hdr_note");
++        hdr.enabled = supported_hdr;
++        display.rows.push_back(std::move(hdr));
+ #endif
+         display.rows.push_back(Row(kFocusPause, "pc_focus_pause", OffOn(), s.display.pause_on_focus_loss ? 1 : 0, "pc_note_focus_pause"));
+         display.rows.push_back(Row(kFocusMute, "pc_focus_mute", OffOn(), s.display.mute_in_background ? 1 : 0, "pc_note_focus_mute"));
+@@ -1911,6 +1917,10 @@ public:
+             s.vr.turn = std::clamp(value, 0, 1);
+             break;
+ #if PT_IOS
++        case kIosHdr:
++            if (!app_.renderer.Context().ios_hdr_supported) return;
++            s.display.ios_hdr = value != 0;
++            break;
+         case kIosMetalFx: {
+             std::string reason;
+             if (value && !pt::UpscaleHost::Get().Available(pt::UpscalerKind::MetalFx, reason)) return;
+@@ -2365,7 +2375,7 @@ private:
+         kLoopBrowser, kExtras, kFreecam, kPhotoMode, kStreetWalk, kStreetRestart, kStreetLeave, kLoopLock, kThirdPerson, kSpeedrun, kLiveSplit, kRunMenu, kRunReal, kRunGame, kRunBest,
+         kArchive, kArchiveLock,
+         kVr, kVrMode, kVrFlashlight, kVrTurn,
+-        kFrameLimit, kSoundCaptions, kFpsCounter, kMicButton, kPadSensitivity, kIosMetalFx,
++        kFrameLimit, kSoundCaptions, kFpsCounter, kMicButton, kPadSensitivity, kIosMetalFx, kIosHdr,
+         kLoopFirst = 1000,
+         kRunSplitFirst = 3000,
+         kModFirst = 2000,
+@@ -4859,6 +4869,9 @@ int main(int argc, char** argv) {
+             app.xr.reset();
+         }
+     }
++#if PT_IOS
++    app.renderer.Context().want_ios_hdr = app.settings.display.ios_hdr && !app.xr;
++#endif
+     app.renderer.Context().hooks = &pt::UpscaleHost::Get();
+     app.scene.upscale = UpscaleFromApp(app.settings);
+     if (app.xr) {
