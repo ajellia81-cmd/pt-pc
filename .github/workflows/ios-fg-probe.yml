@@ -1,0 +1,47 @@
+name: P.T. iPhone frame generation presentation probe
+on:
+  push:
+    branches: [work/ios-metalfx-pacing]
+    paths: [ios-backports/fg-probe/**, .github/workflows/ios-fg-probe.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check late-frame policy
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror ios-backports/fg-probe/pacing_test.c -o /tmp/pt-pacer-test
+          /tmp/pt-pacer-test
+      - name: Build iPhoneOS arm64 test app
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          mkdir -p package/Payload/PTFrameProbe.app
+          APP=package/Payload/PTFrameProbe.app
+          xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" -O2 -Wall -Wextra -fobjc-arc \
+            ios-backports/fg-probe/main.m -framework UIKit -framework Metal -framework MetalFX -framework QuartzCore -o "$APP/PTFrameProbe"
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib
+          p = dict(CFBundleExecutable="PTFrameProbe", CFBundleIdentifier="org.ptport.frameprobe",
+                   CFBundleName="PTFrameProbe", CFBundleDisplayName="P.T. Frame Probe",
+                   CFBundlePackageType="APPL", CFBundleShortVersionString="0.1", CFBundleVersion="1",
+                   LSRequiresIPhoneOS=True, MinimumOSVersion="26.0",
+                   CADisableMinimumFrameDurationOnPhone=True, UILaunchScreen={},
+                   UIDeviceFamily=[1], CFBundleSupportedPlatforms=["iPhoneOS"],
+                   UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight", "UIInterfaceOrientationLandscapeLeft"])
+          Path("package/Payload/PTFrameProbe.app/Info.plist").write_bytes(plistlib.dumps(p))
+          PY
+          lipo -verify_arch arm64 "$APP/PTFrameProbe"
+          plutil -lint "$APP/Info.plist"
+          (cd package && ditto -c -k --keepParent --norsrc --noextattr --noqtn Payload PT-Frame-Probe-unsigned.ipa)
+          shasum -a 256 package/PT-Frame-Probe-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pt-frame-generation-probe
+          path: package/PT-Frame-Probe-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error
