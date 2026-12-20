@@ -39,7 +39,7 @@ jobs:
                    UISupportedInterfaceOrientations=["UIInterfaceOrientationLandscapeRight", "UIInterfaceOrientationLandscapeLeft"])
           Path("package/Payload/PTFrameProbe.app/Info.plist").write_bytes(plistlib.dumps(p))
           PY
-          lipo -verify_arch arm64 "$APP/PTFrameProbe"
+          xcrun lipo "$APP/PTFrameProbe" -verify_arch arm64
           plutil -lint "$APP/Info.plist"
           (cd package && ditto -c -k --keepParent --norsrc --noextattr --noqtn Payload PT-Frame-Probe-unsigned.ipa)
           shasum -a 256 package/PT-Frame-Probe-unsigned.ipa
