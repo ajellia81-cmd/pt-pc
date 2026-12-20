@@ -1,0 +1,92 @@
+diff --git a/src/engine/render/model_cache.cpp b/src/engine/render/model_cache.cpp
+index 05ba677..3b4919e 100644
+--- a/src/engine/render/model_cache.cpp
++++ b/src/engine/render/model_cache.cpp
+@@ -410,7 +410,7 @@ const ModelEntry* ModelCache::Load(const std::string& path, const std::string& k
+     entry.bone_parents = model.bone_parent;
+     entry.bone_bind_world = model.bone_world;
+     entry.skinned = skinned && !model.bone_names.empty();
+-    entry.mesh = scene_.Upload(model.mesh);
++    entry.mesh = scene_.Upload(model.mesh, parsed && stage_scope_ > 0 && !skinned);
+     if (entry.mesh) {
+         entry.mesh->skinned = entry.skinned;
+     }
+diff --git a/src/engine/render/scene_renderer.cpp b/src/engine/render/scene_renderer.cpp
+index 1b3fea2..c4bb4a9 100644
+--- a/src/engine/render/scene_renderer.cpp
++++ b/src/engine/render/scene_renderer.cpp
+@@ -1089,7 +1089,7 @@ void SceneRenderer::UpdateColorLut(const ScreenSettings& screen) {
+     }
+ }
+ 
+-std::unique_ptr<GpuMesh> SceneRenderer::Upload(const MeshData& data) {
++std::unique_ptr<GpuMesh> SceneRenderer::Upload(const MeshData& data, bool prefetched_static) {
+     auto& ctx = renderer_->Context();
+     auto mesh = std::make_unique<GpuMesh>();
+     mesh->name = data.name;
+@@ -1107,10 +1107,48 @@ std::unique_ptr<GpuMesh> SceneRenderer::Upload(const MeshData& data) {
+     }
+     const VkBufferUsageFlags rt_usage =
+         ctx.ray_query ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0;
+-    ctx.CreateBuffer(mesh->vertices, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rt_usage, false);
+-    ctx.CreateBuffer(mesh->indices, index_bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rt_usage, false);
+-    ctx.Upload(mesh->vertices, data.vertices.data(), vertex_bytes);
+-    ctx.Upload(mesh->indices, data.indices.data(), index_bytes);
++    if (!ctx.CreateBuffer(mesh->vertices, vertex_bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rt_usage, false) ||
++        !ctx.CreateBuffer(mesh->indices, index_bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | rt_usage, false)) {
++        ctx.DestroyBuffer(mesh->vertices);
++        ctx.DestroyBuffer(mesh->indices);
++        return nullptr;
++    }
++    // Avoid waiting for two separate copies during prefetched hallway activation.
++    // Stage-owned meshes are retired after the existing device-idle barrier.
++    constexpr VkDeviceSize staging_limit = 64ull * 1024 * 1024;
++    if (prefetched_static && vertex_bytes <= staging_limit && index_bytes <= staging_limit - vertex_bytes) {
++        vk::Buffer staging;
++        const auto total = vertex_bytes + index_bytes;
++        if (ctx.CreateBuffer(staging, total, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true)) {
++            std::memcpy(staging.mapped, data.vertices.data(), vertex_bytes);
++            std::memcpy(static_cast<char*>(staging.mapped) + vertex_bytes, data.indices.data(), index_bytes);
++            if (vmaFlushAllocation(ctx.allocator, staging.allocation, 0, total) == VK_SUCCESS) {
++                ctx.SubmitUpload([&](VkCommandBuffer cmd) {
++                    const VkBufferCopy vertices{0, 0, vertex_bytes};
++                    const VkBufferCopy indices{vertex_bytes, 0, index_bytes};
++                    vkCmdCopyBuffer(cmd, staging.buffer, mesh->vertices.buffer, 1, &vertices);
++                    vkCmdCopyBuffer(cmd, staging.buffer, mesh->indices.buffer, 1, &indices);
++                    VkMemoryBarrier2 barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
++                    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++                    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++                    barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++                    barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
++                    VkDependencyInfo deps{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
++                    deps.memoryBarrierCount = 1;
++                    deps.pMemoryBarriers = &barrier;
++                    vkCmdPipelineBarrier2(cmd, &deps);
++                }, staging);
++                return mesh;
++            }
++            ctx.DestroyBuffer(staging);
++        }
++    }
++    if (!ctx.Upload(mesh->vertices, data.vertices.data(), vertex_bytes) ||
++        !ctx.Upload(mesh->indices, data.indices.data(), index_bytes)) {
++        ctx.DestroyBuffer(mesh->vertices);
++        ctx.DestroyBuffer(mesh->indices);
++        return nullptr;
++    }
+     return mesh;
+ }
+ 
+diff --git a/src/engine/render/scene_renderer.h b/src/engine/render/scene_renderer.h
+index 9ba76f3..a58444a 100644
+--- a/src/engine/render/scene_renderer.h
++++ b/src/engine/render/scene_renderer.h
+@@ -174,7 +174,7 @@ public:
+     void Shutdown();
+     bool LoadResources(Vfs& vfs);
+ 
+-    std::unique_ptr<GpuMesh> Upload(const MeshData& data);
++    std::unique_ptr<GpuMesh> Upload(const MeshData& data, bool prefetched_static = false);
+     void Destroy(GpuMesh& mesh);
+ 
+     void Render(const Camera& camera, const std::vector<DrawItem>& items);
