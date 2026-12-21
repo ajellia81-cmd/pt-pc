@@ -16,7 +16,7 @@ enum { W=320, H=180, Count=24 };
 @implementation PTProbe {
     PTView *_surface;
     UILabel *_status;
-    UISegmentedControl *_mode, *_latency;
+    UISegmentedControl *_mode, *_latency, *_path;
     NSMutableString *_trace;
     uint64_t _callback;
     NSUInteger _submittedReal, _submittedGenerated, _noTimestamp;
@@ -126,6 +126,12 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     _latency.selectedSegmentIndex=0;
     [self.view addSubview:_latency];
     [_latency addTarget:self action:@selector(toggle) forControlEvents:UIControlEventValueChanged];
+    _path=[[UISegmentedControl alloc] initWithItems:@[@"Direct",@"Queued",@"Small",@"Small Q"]];
+    _path.frame=CGRectMake(20,254,344,36);
+    _path.backgroundColor=UIColor.systemGray5Color;
+    _path.selectedSegmentIndex=0;
+    [self.view addSubview:_path];
+    [_path addTarget:self action:@selector(toggle) forControlEvents:UIControlEventValueChanged];
     _gpu=MTLCreateSystemDefaultDevice();
     if (!_gpu) { _status.text=@"Metal device unavailable"; return; }
     _predict=[_gpu newCommandQueue]; _display=[_gpu newCommandQueue];
@@ -158,7 +164,10 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     [super viewDidLayoutSubviews];
     CGFloat scale=self.view.window.windowScene.screen.scale;
     if(scale<=0) scale=UIScreen.mainScreen.scale;
-    ((CAMetalLayer *)_surface.layer).drawableSize=CGSizeMake(_surface.bounds.size.width*scale,_surface.bounds.size.height*scale);
+    if (_path.selectedSegmentIndex>=2) scale=0.5;
+    CAMetalLayer *layer=(CAMetalLayer *)_surface.layer;
+    CGSize px=CGSizeMake(ceil(_surface.bounds.size.width*scale),ceil(_surface.bounds.size.height*scale));
+    if(px.width>0 && px.height>0 && !CGSizeEqualToSize(layer.drawableSize,px)) layer.drawableSize=px;
 }
 - (void)record:(NSString *)event frame:(uint64_t)frame at:(CFTimeInterval)time extra:(NSString *)extra {
     if (_trace.length>4000000) {
@@ -182,8 +191,12 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     _rateAccumulator=0; _lastTarget=0; _lastCallback=0; _rateSamples=0;
     _submittedReal=0; _submittedGenerated=0; _noTimestamp=0;
     _link.preferredFrameLatency=_latency.selectedSegmentIndex==1 ? 2 : 1;
+    [self.view setNeedsLayout];
+    [self.view layoutIfNeeded];
+    CGSize px=((CAMetalLayer *)_surface.layer).drawableSize;
     [self record:@"reset" frame:0 at:CACurrentMediaTime() extra:
-        [NSString stringWithFormat:@"latency=%.1f",(double)_link.preferredFrameLatency]];
+        [NSString stringWithFormat:@"latency=%.1f path=%ld size=%.0fx%.0f",
+        (double)_link.preferredFrameLatency,(long)_path.selectedSegmentIndex,px.width,px.height]];
 }
 - (void)suspend { _link.paused=YES; [self toggle]; }
 - (void)resume { _link.paused=NO; }
@@ -337,8 +350,11 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
             });
         }];
         CFTimeInterval submit=CACurrentMediaTime();
+        // Both paths use untimed presentation; the link owns the time.
+        BOOL queued=(_path.selectedSegmentIndex&1)!=0;
+        if(queued) [command presentDrawable:drawable];
         [command commit];
-        [drawable present];  // CAMetalDisplayLink owns timing.
+        if(!queued) [drawable present];
         [self record:@"drawable_submit" frame:frame at:submit extra:
             [NSString stringWithFormat:@"%@ deadline_slack_ms=%.3f present_return_ms=%.3f",
                 detail,(update.targetTimestamp-submit)*1000,(CACurrentMediaTime()-submit)*1000]];
