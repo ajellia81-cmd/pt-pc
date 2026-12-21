@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#include <math.h>
 #import "pacing.h"
 
 enum { W=320, H=180, Count=24 };
@@ -20,7 +21,8 @@ enum { W=320, H=180, Count=24 };
     NSMutableString *_trace;
     uint64_t _callback;
     NSUInteger _submittedReal, _submittedGenerated, _noTimestamp;
-    CFTimeInterval _lastCallback;
+    CFTimeInterval _lastCallback, _slotOrigin;
+    int64_t _lastRealCycle;
     CAMetalDisplayLink *_link;
     id<MTLDevice> _gpu;
     id<MTLCommandQueue> _predict, _display;
@@ -107,7 +109,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     _status.backgroundColor=[UIColor colorWithWhite:0 alpha:0.8];
     [self.view addSubview:_status];
     _trace=[NSMutableString string];
-    _mode=[[UISegmentedControl alloc] initWithItems:@[@"Off",@"Precomputed",@"MetalFX",@"Raw 120"]];
+    _mode=[[UISegmentedControl alloc] initWithItems:@[@"Off",@"Precomputed",@"MetalFX",@"Raw 60"]];
     _mode.frame=CGRectMake(20,168,344,36);
     _mode.backgroundColor=UIColor.systemGray5Color;
     _mode.selectedSegmentIndex=0;
@@ -155,7 +157,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     NSInteger maxHz=self.view.window.windowScene.screen.maximumFramesPerSecond;
     if(maxHz==0) maxHz=UIScreen.mainScreen.maximumFramesPerSecond;
     _modeRefresh=(NSUInteger)maxHz;
-    _link.preferredFrameRateRange=CAFrameRateRangeMake(60, (float)MAX(60,maxHz), (float)MAX(60,maxHz));
+    _link.preferredFrameRateRange=CAFrameRateRangeMake(30, 60, 60);
     [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(suspend) name:UIApplicationWillResignActiveNotification object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resume) name:UIApplicationDidBecomeActiveNotification object:nil];
@@ -189,7 +191,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     [self presentViewController:vc animated:YES completion:nil];
 }
 - (void)toggle {
-    ++_epoch; _ready=nil; _readyId=0; _pacer=(PTPacer){0};
+    ++_epoch; _slotOrigin=0; _lastRealCycle=-1; _ready=nil; _readyId=0; _pacer=(PTPacer){0};
     _realShown=0; _generatedShown=0; _generatedDone=0; _start=0;
     _rateAccumulator=0; _lastTarget=0; _lastCallback=0; _rateSamples=0;
     _submittedReal=0; _submittedGenerated=0; _noTimestamp=0;
@@ -222,7 +224,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
         _fx.colorTexture=_frames[n]; _fx.outputTexture=out;
         _fx.depthTexture=_depth; _fx.motionTexture=_motion[n];
         _fx.motionVectorScaleX=1; _fx.motionVectorScaleY=1;
-        _fx.deltaTime=1.f/60.f; _fx.nearPlane=0.05f; _fx.farPlane=100.f;
+        _fx.deltaTime=1.f/30.f; _fx.nearPlane=0.05f; _fx.farPlane=100.f;
         _fx.aspectRatio=(float)W/H; _fx.fieldOfView=65;
         _fx.shouldResetHistory=(next==2 || n==0 || n==12);
         [_fx encodeToCommandBuffer:command];
@@ -269,34 +271,39 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     _lastTarget=target;
     const BOOL raw=_mode.selectedSegmentIndex==3;
     const BOOL on=_mode.selectedSegmentIndex==1 || (_mode.selectedSegmentIndex==2 && !_fault);
-    // At low refresh, prioritize real frames on every callback.
-    const BOOL highCadence=_modeRefresh>=90 && (_rateSamples<4 || _rateAccumulator<=0.0125);
-    BOOL cadenceOk=on && highCadence;
+    // Source frames are scheduled at 30 Hz independently of display callback rate.
+    // The deadline for a cycle's optional midpoint never delays its next real frame.
+    CFTimeInterval clock=target>0 ? target : now;
+    if(_slotOrigin==0) { _slotOrigin=clock; _lastRealCycle=-1; }
+    double elapsed=MAX(0.0,clock-_slotOrigin);
+    int64_t slot=(int64_t)llround(elapsed*60.0);
+    int64_t cycle=slot/2;
+    BOOL dueReal=raw || cycle>_lastRealCycle;
+    BOOL dueMid=!raw && !dueReal && (slot&1) && (_pacer.tick&1);
     uint64_t next=_pacer.real+1;
-    BOOL conceptualMid=(_pacer.tick&1) && _pacer.pending==next;
+    if(!dueReal && !dueMid) {
+        [self record:@"skip" frame:next at:now extra:@"between_slots"];
+        return;
+    }
     BOOL beforeDeadline=CACurrentMediaTime()<update.targetTimestamp;
-    // At high refresh reserve alternate slots even when the mode is Off.
-    if(raw || !highCadence) _pacer.tick&=~(uint64_t)1;
     id<CAMetalDrawable> drawable=update.drawable;
     if(_displayInFlight>=2 || !drawable) {
         [self record:@"skip" frame:next at:now extra:drawable?@"display_busy":@"no_drawable"];
         return;
     }
     PTPacer proposed=_pacer;
-    uint64_t candidate=cadenceOk?(_mode.selectedSegmentIndex==1?next:_readyId):0;
+    if(dueReal) proposed.tick&=~(uint64_t)1;
+    uint64_t candidate=on && dueMid?(_mode.selectedSegmentIndex==1?next:_readyId):0;
     PTFrameKind kind=PTNext(&proposed,next,candidate,beforeDeadline);
     if(kind==PTSkip) {
         _pacer=proposed;
-        [self record:@"skip" frame:next at:now extra:!on?@"off_slot":!beforeDeadline?@"deadline":candidate!=next?@"not_ready":@"no_midpoint_slot"];
+        [self record:@"skip" frame:next at:now extra:!on?@"off_slot":!beforeDeadline?@"deadline":@"not_ready"];
+        return;
     }
-    BOOL repeat=kind==PTSkip && cadenceOk && conceptualMid && beforeDeadline && _pacer.real>0;
-    // Raw advances through distinct half-step images every callback, but
-    // has no interpolation, alternating slot policy, or prediction queue.
     uint64_t rawIndex=proposed.real;
     id<MTLTexture> rawSource=(rawIndex&1)?_midpoints[((rawIndex+1)/2)%Count]:_frames[(rawIndex/2)%Count];
     id<MTLTexture> src=kind==PTReal?(raw?rawSource:_frames[proposed.real%Count]):
-        kind==PTGenerated?(_mode.selectedSegmentIndex==1?_midpoints[next%Count]:_ready):
-        repeat?_frames[_pacer.real%Count]:nil;
+        (_mode.selectedSegmentIndex==1?_midpoints[next%Count]:_ready);
     if(src) {
         id<MTLCommandBuffer> command=[_display commandBuffer];
         MTLRenderPassDescriptor *pass=[MTLRenderPassDescriptor renderPassDescriptor];
@@ -317,6 +324,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
         }
         _pacer=proposed;
         if(kind==PTReal) {
+            _lastRealCycle=cycle;
             ++_submittedReal;
             if(_readyId<=_pacer.real) { _ready=nil; _readyId=0; }
         } else if(kind==PTGenerated) {
@@ -324,8 +332,8 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
             _ready=nil; _readyId=0;
         }
         ++_displayInFlight;
-        uint64_t epoch=_epoch, sequence=_callback, frame=repeat?_pacer.real:next;
-        NSString *type=kind==PTReal?@"real":kind==PTGenerated?@"midpoint":@"repeat";
+        uint64_t epoch=_epoch, sequence=_callback, frame=next;
+        NSString *type=kind==PTReal?@"real":@"midpoint";
         NSString *detail=[NSString stringWithFormat:@"%@ slot=%llu",type,(unsigned long long)sequence];
         [command addScheduledHandler:^(id<MTLCommandBuffer> cb) {
             (void)cb;
@@ -358,13 +366,13 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
         [self record:@"drawable_submit" frame:frame at:submit extra:
             [NSString stringWithFormat:@"%@ deadline_slack_ms=%.3f present_return_ms=%.3f",
                 detail,(update.targetTimestamp-submit)*1000,(CACurrentMediaTime()-submit)*1000]];
-        if(kind==PTReal && cadenceOk) [self generate:_pacer.real+1];
+        if(kind==PTReal && on && !raw) [self generate:_pacer.real+1];
     }
     if(now-_start>=1) {
         double t=now-_start;
-        NSString *mode=raw?@"Raw 120":_mode.selectedSegmentIndex==2?(_fault?@"MetalFX error":@"MetalFX"):
+        NSString *mode=raw?@"Raw 60":_mode.selectedSegmentIndex==2?(_fault?@"MetalFX error":@"MetalFX"):
             _mode.selectedSegmentIndex==1?@"Precomputed":@"Off";
-        _status.text=[NSString stringWithFormat:@"%@ | callback ~%.0f Hz | panel max %lu\nGPU generated %.0f/s | submitted %.0f real + %.0f mid/s\nActual present: %.0f real + %.0f mid/s | no timestamp %lu",mode,
+        _status.text=[NSString stringWithFormat:@"%@ | 30→60 test | callback ~%.0f Hz (max %lu)\nGPU generated %.0f/s | submitted %.0f real + %.0f mid/s\nActual present: %.0f real + %.0f mid/s | no timestamp %lu",mode,
             _rateAccumulator>0?1./_rateAccumulator:0.,(unsigned long)_modeRefresh,_generatedDone/t,
             _submittedReal/t,_submittedGenerated/t,_realShown/t,_generatedShown/t,(unsigned long)_noTimestamp];
         _start=now; _generatedDone=0; _realShown=0; _generatedShown=0;
