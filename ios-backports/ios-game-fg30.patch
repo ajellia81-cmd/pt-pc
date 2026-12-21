@@ -781,10 +781,10 @@ index f55905e..1029ca1 100644
          hdr.enabled = supported_hdr;
          display.rows.push_back(std::move(hdr));
 +        const bool fg_supported = app_.renderer.IosFrameGenSupported();
-+        auto fg = Row(kIosFrameGen, "pc_ios_frame_gen", OffOn(), fg_supported && s.display.ios_frame_gen,
++        auto ios_fg_row = Row(kIosFrameGen, "pc_ios_frame_gen", OffOn(), fg_supported && s.display.ios_frame_gen,
 +                      !fg_supported ? "pc_note_ios_fg_unavailable" : "pc_note_ios_fg_restart");
-+        fg.enabled = fg_supported;
-+        display.rows.push_back(std::move(fg));
++        ios_fg_row.enabled = fg_supported;
++        display.rows.push_back(std::move(ios_fg_row));
  #endif
          display.rows.push_back(Row(kFocusPause, "pc_focus_pause", OffOn(), s.display.pause_on_focus_loss ? 1 : 0, "pc_note_focus_pause"));
          display.rows.push_back(Row(kFocusMute, "pc_focus_mute", OffOn(), s.display.mute_in_background ? 1 : 0, "pc_note_focus_mute"));
