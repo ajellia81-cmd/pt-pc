@@ -311,10 +311,10 @@ index 0000000..679ca0e
 +}
 diff --git a/src/engine/render/upscale/ios_frame_present.mm b/src/engine/render/upscale/ios_frame_present.mm
 new file mode 100644
-index 0000000..aed4f61
+index 0000000..c4d272d
 --- /dev/null
 +++ b/src/engine/render/upscale/ios_frame_present.mm
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,405 @@
 +#define VK_USE_PLATFORM_METAL_EXT 1
 +#import <UIKit/UIKit.h>
 +#import <QuartzCore/QuartzCore.h>
@@ -356,6 +356,8 @@ index 0000000..aed4f61
 +namespace {
 +MTLPixelFormat MetalFormat(VkFormat f) {
 +    switch(f) {
++    case VK_FORMAT_R8G8B8A8_UNORM: return MTLPixelFormatRGBA8Unorm;
++    case VK_FORMAT_R8G8B8A8_SRGB: return MTLPixelFormatRGBA8Unorm_sRGB;
 +    case VK_FORMAT_B8G8R8A8_UNORM: return MTLPixelFormatBGRA8Unorm;
 +    case VK_FORMAT_B8G8R8A8_SRGB: return MTLPixelFormatBGRA8Unorm_sRGB;
 +    case VK_FORMAT_R16G16B16A16_SFLOAT: return MTLPixelFormatRGBA16Float;
@@ -405,12 +407,11 @@ index 0000000..aed4f61
 +    double openedAt=CACurrentMediaTime(), lastRealSubmit=0;
 +    std::shared_ptr<PtFrameDisplayCounts> counts = std::make_shared<PtFrameDisplayCounts>();
 +
-+    id<MTLTexture> Texture(const vk::Image& image, VkImageAspectFlagBits plane = VK_IMAGE_ASPECT_PLANE_0_BIT) {
++    id<MTLTexture> Texture(const vk::Image& image) {
 +        if (!image.image) return nil;
 +        VkExportMetalTextureInfoEXT d{VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT};
 +        d.image=image.image;
 +        d.plane=VK_IMAGE_ASPECT_PLANE_0_BIT;
-+        (void)plane; // depth has one plane as well
 +        VkExportMetalObjectsInfoEXT o{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,&d};
 +        exporter(ctx.device,&o);
 +        return d.mtlTexture;
@@ -453,7 +454,14 @@ index 0000000..aed4f61
 +        id<MTLTexture> out=[device newTextureWithDescriptor:d];
 +        id<MTLCommandBuffer> cb=[predict commandBuffer];
 +        if (!out || !cb) return;
++        const auto permits=[](id<MTLTexture> t, MTLTextureUsage usage) {return (t.usage&usage)==usage;};
++        if (!permits(c,fx.colorTextureUsage)||!permits(prev,fx.colorTextureUsage)||!permits(motion,fx.motionTextureUsage)||
++            !permits(depth,fx.depthTextureUsage)||!permits(out,fx.outputTextureUsage)) {
++            failed=true;
++            return;
++        }
 +        fx.colorTexture=c; fx.prevColorTexture=prev; fx.depthTexture=depth; fx.motionTexture=motion;
++        fx.depthReversed=YES;
 +        fx.outputTexture=out; fx.motionVectorScaleX=p.extent.width; fx.motionVectorScaleY=p.extent.height;
 +        fx.jitterOffsetX=0; fx.jitterOffsetY=0;
 +        fx.deltaTime=p.seconds; fx.nearPlane=p.near_plane; fx.farPlane=100000.f;
@@ -574,18 +582,20 @@ index 0000000..aed4f61
 +          "using namespace metal; struct V {float4 p [[position]]; float2 uv;};"
 +          "vertex V v(uint i [[vertex_id]]) { float2 u=float2((i<<1)&2,i&2); V o; o.p=float4(u.x*2-1,1-u.y*2,0,1); o.uv=u; return o; }"
 +          "fragment float4 f(V v [[stage_in]], texture2d<float> c [[texture(0)]], texture2d<float> u [[texture(1)]], constant float4& cfg [[buffer(0)]]) {"
-+          "constexpr sampler s(filter::linear); float2 scale=float2(min(1.,cfg.z/cfg.w),min(1.,cfg.w/cfg.z));"
-+          "float2 uv=(v.uv-.5)/scale+.5; if(any(uv<0.)||any(uv>1.)) return float4(0,0,0,1);"
++          "constexpr sampler s(filter::linear); float2 scale=float2(min(1.0f,cfg.z/cfg.w),min(1.0f,cfg.w/cfg.z));"
++          "float2 uv=(v.uv-.5f)/scale+.5f; if(any(uv<0.0f)||any(uv>1.0f)) return float4(0,0,0,1);"
 +          "float4 hud=u.sample(s,uv); float3 rgb=c.sample(s,uv).rgb;"
-+          "if(hud.a>0.) { float3 straight=pow(clamp(hud.rgb/hud.a,0.,1.),float3(1./cfg.x));"
-+          "if(cfg.y>0.) straight=select(straight/12.92,pow((straight+.055)/1.055,2.4),straight>.04045);"
-+          "rgb=rgb*(1.-hud.a)+straight*hud.a; } else {rgb+=hud.rgb;}"
++          "if(hud.a>0.0f) { float3 straight=pow(clamp(hud.rgb/hud.a,0.0f,1.0f),float3(1.0f/cfg.x));"
++          "if(cfg.y>0.) straight=select(straight/12.92f,pow((straight+.055f)/1.055f,2.4f),straight>.04045f);"
++          "rgb=rgb*(1.0f-hud.a)+straight*hud.a; } else {rgb+=hud.rgb;}"
 +          "return float4(rgb,1.);}";
 +        NSError* error=nil;
 +        auto lib=[p->device newLibraryWithSource:source options:nil error:&error];
 +        MTLRenderPipelineDescriptor* desc=[MTLRenderPipelineDescriptor new];
 +        desc.vertexFunction=[lib newFunctionWithName:@"v"]; desc.fragmentFunction=[lib newFunctionWithName:@"f"];
-+        auto fmt=MetalFormat(ctx.swapchain.format);
++        const auto renderFormat=MetalFormat(ctx.swapchain.format);
++        const auto fmt=renderFormat==MTLPixelFormatRGBA8Unorm?MTLPixelFormatBGRA8Unorm:
++            renderFormat==MTLPixelFormatRGBA8Unorm_sRGB?MTLPixelFormatBGRA8Unorm_sRGB:renderFormat;
 +        desc.colorAttachments[0].pixelFormat=fmt;
 +        if (lib) p->blit=[p->device newRenderPipelineStateWithDescriptor:desc error:&error];
 +        if (!p->display || !p->predict || !p->blit) { NSLog(@"P.T. frame presentation: %@",error); return nullptr; }
