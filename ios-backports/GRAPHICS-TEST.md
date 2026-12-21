@@ -17,3 +17,9 @@ The user reports no checkerboard jitter in the full-size 30-to-60 probe. At 2868
 Experimental game option is off by default and takes effect after restart. It uses a separate Metal display layer with 60 Hz preferred, no second Vulkan acquire, a bounded Vulkan-to-Metal texture ring, readiness polled via timeline semaphore, and post-interpolation HUD/subtitle composition. At display time it drops not-ready or stale midpoints, prioritizing real frames and keeping simulation dt unchanged. Existing render dimensions and EDR mode are preserved; full-rate observations are only meaningful with stable real input. Plain present lets CAMetalDisplayLink set timing. Unsupported hardware and a failed display path fall back to the original path.
 
 On an iPhone 18 Pro Max, compare off vs on in the same playable scene, separately for SDR and HDR and with upscale off/on; log actual real/midpoint/lost counts, watch cadence and subtitle outlines, and check menu, background plus resume, camera cuts and ending. A compiled IPA is not proof of live gameplay performance. User trace files are not committed.
+
+## Fullscreen transition recovery
+
+Device log for game build 50735956860: the frame generation path opened at 0.601s, then the first fullscreen surface change at 1.219s caused the renderer to close it and fall back at 1.221s. Actual display was later about 30 FPS with the 30 render cap. HDR EDR and MetalFX temporal upscaling (1912x880 to 2868x1320) initialized on the restored path. The private device log was not uploaded.
+
+Fix: distinguish resize from runtime failure, reopen after swapchain rebuild, and retain the reopen request across temporary zero-size surfaces. Runtime failures still fall back. Workflow run 50785368480. On device, verify reinitialization at fullscreen startup, positive real and midpoint counts in a playable corridor, and HDR/SDR plus temporal upscaling separately.
