@@ -60,7 +60,7 @@ index a68b400..0d52683 100644
      struct Input {
          float mouse_sensitivity = 1.0f;
 diff --git a/src/engine/render/renderer.cpp b/src/engine/render/renderer.cpp
-index 35e7dc1..872a9b9 100644
+index 35e7dc1..80b0374 100644
 --- a/src/engine/render/renderer.cpp
 +++ b/src/engine/render/renderer.cpp
 @@ -110,6 +110,12 @@ bool Renderer::Init(SDL_Window* window, const RendererSettings& settings) {
@@ -87,29 +87,84 @@ index 35e7dc1..872a9b9 100644
      vkDeviceWaitIdle(ctx_.device);
      if (imgui_ready_) {
          ImGui_ImplVulkan_Shutdown();
-@@ -354,6 +364,21 @@ bool Renderer::BeginFrame(bool present) {
+@@ -354,28 +364,55 @@ bool Renderer::BeginFrame(bool present) {
          LogInfo("renderer: render size {}x{} (explicit render extent)", render_extent_.width, render_extent_.height);
      }
      presenting_ = window_ && present;
+-    if (presenting_) {
+-        if (swapchain_dirty_) {
+-            int w = 0;
+-            int h = 0;
+-            SDL_GetWindowSizeInPixels(window_, &w, &h);
+-            if (w == 0 || h == 0) {
+-                return false;
+-            }
+-            if (!ctx_.CreateSwapchain(static_cast<uint32_t>(w), static_cast<uint32_t>(h), settings_.vsync)) {
+-                return false;
+-            }
+-            DestroyTargets();
+-            if (render_extent_.width > 0 && render_extent_.height > 0) {
+-                if (!CreateTargets(render_extent_.width, render_extent_.height)) return false;
+-            } else {
+-                if (!CreateTargets(ctx_.swapchain.extent.width, ctx_.swapchain.extent.height)) return false;
+-            }
+-            if (imgui_ready_) {
+-                ImGui_ImplVulkan_SetMinImageCount(ctx_.swapchain.min_image_count);
+-            }
+-            swapchain_dirty_ = false;
 +#if PT_IOS
-+    ios_fg_slot_=-1;
-+    if (ios_fg_ && (IosFrameFailed(ios_fg_) || swapchain_dirty_)) {
-+        IosFrameClose(ios_fg_);
-+        ios_fg_=nullptr;
-+        swapchain_dirty_=true;
-+        LogWarn("MetalFX frame generation: restoring original presentation path");
-+    }
-+    if (presenting_ && ios_fg_) {
-+        const float bright=std::clamp(brightness_override_>0 ? brightness_override_ : output_brightness,0.1f,4.f);
-+        ios_fg_slot_=IosFrameReserve(ios_fg_,RenderExtent(),bright);
-+        if (ios_fg_slot_<0) { IosFramePump(ios_fg_,0.001); return false; }
-+        presenting_=false;
++    ios_fg_slot_ = -1;
++    if (ios_fg_) {
++        const bool failed = IosFrameFailed(ios_fg_);
++        if (failed || (presenting_ && swapchain_dirty_)) {
++            ios_fg_reopen_ = !failed;
++            IosFrameClose(ios_fg_);
++            ios_fg_ = nullptr;
++            swapchain_dirty_ = true;
++            if (failed) LogWarn("MetalFX frame generation: runtime failure; restoring original presentation path");
+         }
 +    }
 +#endif
-     if (presenting_) {
-         if (swapchain_dirty_) {
-             int w = 0;
-@@ -464,6 +489,12 @@ void Renderer::SplitForMetalFx(VkSemaphore signal, uint64_t value, VkSemaphore w
++    if (presenting_ && swapchain_dirty_) {
++        int w = 0;
++        int h = 0;
++        SDL_GetWindowSizeInPixels(window_, &w, &h);
++        if (w == 0 || h == 0) {
++            return false;
++        }
++        if (!ctx_.CreateSwapchain(static_cast<uint32_t>(w), static_cast<uint32_t>(h), settings_.vsync)) {
++            return false;
++        }
++        DestroyTargets();
++        if (render_extent_.width > 0 && render_extent_.height > 0) {
++            if (!CreateTargets(render_extent_.width, render_extent_.height)) return false;
++        } else {
++            if (!CreateTargets(ctx_.swapchain.extent.width, ctx_.swapchain.extent.height)) return false;
++        }
++        if (imgui_ready_) {
++            ImGui_ImplVulkan_SetMinImageCount(ctx_.swapchain.min_image_count);
++        }
++        swapchain_dirty_ = false;
++    }
++#if PT_IOS
++    if (presenting_ && ios_fg_reopen_) {
++        ios_fg_reopen_ = false;
++        ios_fg_ = IosFrameOpen(ctx_, window_);
++        LogInfo("MetalFX frame generation: {} after surface change",
++                ios_fg_ ? "reinitialized" : "unavailable; restoring original presentation path");
++    }
++    if (presenting_ && ios_fg_) {
++        const float bright = std::clamp(brightness_override_ > 0 ? brightness_override_ : output_brightness, 0.1f, 4.f);
++        ios_fg_slot_ = IosFrameReserve(ios_fg_, RenderExtent(), bright);
++        if (ios_fg_slot_ < 0) { IosFramePump(ios_fg_, 0.001); return false; }
++        presenting_ = false;
++    }
++#endif
++    if (presenting_) {
+         const VkResult acquire = ctx_.AcquireNextImage(frame.image_available, &image_index_);
+         ctx_.CheckDeviceLost(acquire, "swapchain acquire");
+         if (acquire == VK_NOT_READY || acquire == VK_TIMEOUT) {
+@@ -464,6 +501,12 @@ void Renderer::SplitForMetalFx(VkSemaphore signal, uint64_t value, VkSemaphore w
      external_wait_.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
  }
  
@@ -122,7 +177,7 @@ index 35e7dc1..872a9b9 100644
  void Renderer::EndFrame(bool draw_ui) {
      Frame& frame = frames_[frame_index_];
      VkCommandBuffer cmd = Cmd();
-@@ -491,6 +522,62 @@ void Renderer::EndFrame(bool draw_ui) {
+@@ -491,6 +534,62 @@ void Renderer::EndFrame(bool draw_ui) {
      rendering.layerCount = 1;
      rendering.colorAttachmentCount = 1;
      rendering.pColorAttachments = &color;
@@ -186,7 +241,7 @@ index 35e7dc1..872a9b9 100644
      vkCmdBeginRendering(cmd, &rendering);
      Composite(cmd, composite_set_, 0.0f, extent);
 diff --git a/src/engine/render/renderer.h b/src/engine/render/renderer.h
-index f4c23cf..fa6a858 100644
+index f4c23cf..5641e40 100644
 --- a/src/engine/render/renderer.h
 +++ b/src/engine/render/renderer.h
 @@ -8,6 +8,9 @@
@@ -215,13 +270,14 @@ index f4c23cf..fa6a858 100644
      bool HdrActive() const { return ctx_.swapchain.hdr; }
      VkFormat SceneColorFormat() const { return HdrActive() ? VK_FORMAT_R16G16B16A16_SFLOAT : kSceneColorFormat; }
      static constexpr VkFormat kSceneColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
-@@ -105,6 +117,10 @@ private:
+@@ -105,6 +117,11 @@ private:
      bool final_ready_ = false;
      float brightness_override_ = 0.0f;
  
 +#if PT_IOS
 +    IosFramePresent* ios_fg_ = nullptr;
 +    int ios_fg_slot_ = -1;
++    bool ios_fg_reopen_ = false;
 +#endif
      vk::Image scene_color_;
      vk::Image final_;
@@ -773,7 +829,7 @@ index 1106be2..ee002f7 100644
      {"pc_ios_hdr_pending", {"Restart to apply. The previous output mode is still active."}},
      {"pc_ios_hdr_no", {"HDR is unavailable on this device or output path."}},
 diff --git a/src/main.cpp b/src/main.cpp
-index f55905e..1029ca1 100644
+index f55905e..d9e2d28 100644
 --- a/src/main.cpp
 +++ b/src/main.cpp
 @@ -1704,6 +1704,11 @@ public:
