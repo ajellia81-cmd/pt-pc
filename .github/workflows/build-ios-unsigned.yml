@@ -12,6 +12,14 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+      - name: Select Xcode 26 for iOS frame interpolation
+        run: |
+          for candidate in /Applications/Xcode_26*.app; do
+            if [ -d "$candidate/Contents/Developer" ]; then DEVELOPER_DIR="$candidate/Contents/Developer"; fi
+          done
+          test -n "${DEVELOPER_DIR:-}"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          DEVELOPER_DIR="$DEVELOPER_DIR" xcodebuild -version
       - name: Install build tools
         run: brew install cmake ninja shaderc molten-vk vulkan-headers harfbuzz pkgconf glm
       - name: Fetch port source
@@ -292,6 +300,14 @@ jobs:
             git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/$patch.patch"
             git -C source/build/port-src apply "$GITHUB_WORKSPACE/$patch.patch"
           done
+      - name: Apply experimental 30-to-60 game presentation
+        run: |
+          git fetch --no-tags origin c37991e0b565a17513bb59118abcf3bbb487a837
+          git show c37991e0b565a17513bb59118abcf3bbb487a837:ios-backports/ios-game-fg30.patch > ios-game-fg30.patch
+          git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/ios-game-fg30.patch"
+          git -C source/build/port-src apply "$GITHUB_WORKSPACE/ios-game-fg30.patch"
+          grep -F 'CAFrameRateRangeMake(30,60,60)' source/build/port-src/src/engine/render/upscale/ios_frame_present.mm
+          grep -F '[drawable present]' source/build/port-src/src/engine/render/upscale/ios_frame_present.mm
       - name: Convert public PC port icon for iPhone
         run: |
           ICON_DIR=source/build/port-src/assets/apple/Assets.xcassets/AppIcon.appiconset
@@ -399,7 +415,7 @@ jobs:
           shasum -a 256 package/PT-iPhone-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: pt-iphone-metalfx-hdr-test
+          name: pt-iphone-metalfx-fg30-game-test
           path: package/PT-iPhone-unsigned.ipa
           retention-days: 7
           if-no-files-found: error
