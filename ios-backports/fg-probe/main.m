@@ -126,7 +126,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     _latency.selectedSegmentIndex=0;
     [self.view addSubview:_latency];
     [_latency addTarget:self action:@selector(toggle) forControlEvents:UIControlEventValueChanged];
-    _path=[[UISegmentedControl alloc] initWithItems:@[@"Direct",@"Queued",@"Small",@"Small Q"]];
+    _path=[[UISegmentedControl alloc] initWithItems:@[@"100%",@"83%",@"67%",@"50%",@"33%",@"17%"]];
     _path.frame=CGRectMake(20,254,344,36);
     _path.backgroundColor=UIColor.systemGray5Color;
     _path.selectedSegmentIndex=0;
@@ -164,13 +164,16 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     [super viewDidLayoutSubviews];
     CGFloat scale=self.view.window.windowScene.screen.scale;
     if(scale<=0) scale=UIScreen.mainScreen.scale;
-    if (_path.selectedSegmentIndex>=2) scale=0.5;
+    // Fractions of native drawable size. Never change the internal test image.
+    static const CGFloat ratios[]={1.,5./6.,2./3.,1./2.,1./3.,1./6.};
+    NSInteger preset=_path.selectedSegmentIndex;
+    if(preset>=0 && preset<(NSInteger)(sizeof(ratios)/sizeof(ratios[0]))) scale*=ratios[preset];
     CAMetalLayer *layer=(CAMetalLayer *)_surface.layer;
     CGSize px=CGSizeMake(ceil(_surface.bounds.size.width*scale),ceil(_surface.bounds.size.height*scale));
     if(px.width>0 && px.height>0 && !CGSizeEqualToSize(layer.drawableSize,px)) layer.drawableSize=px;
 }
 - (void)record:(NSString *)event frame:(uint64_t)frame at:(CFTimeInterval)time extra:(NSString *)extra {
-    if (_trace.length>4000000) {
+    if (_trace.length>8000000) {
         NSRange newline=[_trace rangeOfString:@"\n" options:0 range:NSMakeRange(500000,_trace.length-500000)];
         if(newline.location!=NSNotFound) [_trace deleteCharactersInRange:NSMakeRange(0,NSMaxRange(newline))];
     }
@@ -195,7 +198,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     [self.view layoutIfNeeded];
     CGSize px=((CAMetalLayer *)_surface.layer).drawableSize;
     [self record:@"reset" frame:0 at:CACurrentMediaTime() extra:
-        [NSString stringWithFormat:@"latency=%.1f path=%ld size=%.0fx%.0f",
+        [NSString stringWithFormat:@"latency=%.1f size_preset=%ld size=%.0fx%.0f",
         (double)_link.preferredFrameLatency,(long)_path.selectedSegmentIndex,px.width,px.height]];
 }
 - (void)suspend { _link.paused=YES; [self toggle]; }
@@ -350,11 +353,8 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
             });
         }];
         CFTimeInterval submit=CACurrentMediaTime();
-        // Both paths use untimed presentation; the link owns the time.
-        BOOL queued=(_path.selectedSegmentIndex&1)!=0;
-        if(queued) [command presentDrawable:drawable];
         [command commit];
-        if(!queued) [drawable present];
+        [drawable present]; // Untimed: the display link owns presentation time.
         [self record:@"drawable_submit" frame:frame at:submit extra:
             [NSString stringWithFormat:@"%@ deadline_slack_ms=%.3f present_return_ms=%.3f",
                 detail,(update.targetTimestamp-submit)*1000,(CACurrentMediaTime()-submit)*1000]];
