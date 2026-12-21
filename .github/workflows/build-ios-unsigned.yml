@@ -302,8 +302,8 @@ jobs:
           done
       - name: Apply experimental 30-to-60 game presentation
         run: |
-          git fetch --no-tags origin c37991e0b565a17513bb59118abcf3bbb487a837
-          git show c37991e0b565a17513bb59118abcf3bbb487a837:ios-backports/ios-game-fg30.patch > ios-game-fg30.patch
+          git fetch --no-tags origin 1f13cb810a95bed97296d2cac84867c8017340c1
+          git show 1f13cb810a95bed97296d2cac84867c8017340c1:ios-backports/ios-game-fg30.patch > ios-game-fg30.patch
           git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/ios-game-fg30.patch"
           git -C source/build/port-src apply "$GITHUB_WORKSPACE/ios-game-fg30.patch"
           grep -F 'CAFrameRateRangeMake(30,60,60)' source/build/port-src/src/engine/render/upscale/ios_frame_present.mm
@@ -349,7 +349,7 @@ jobs:
       - name: Build unsigned ARM64 iPhone application
         run: |
           cd source
-          python3 tools/build_native.py ios --source build/port-src --moltenvk-root "$GITHUB_WORKSPACE/moltenvk-clean" --build-number 1
+          python3 tools/build_native.py ios --developer-dir "$DEVELOPER_DIR" --source build/port-src --moltenvk-root "$GITHUB_WORKSPACE/moltenvk-clean" --build-number 1
       - name: Verify Korean text shaping and rasterization
         shell: python
         run: |
