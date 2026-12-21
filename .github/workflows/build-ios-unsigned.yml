@@ -302,8 +302,8 @@ jobs:
           done
       - name: Apply experimental 30-to-60 game presentation
         run: |
-          git fetch --no-tags origin 1f13cb810a95bed97296d2cac84867c8017340c1
-          git show 1f13cb810a95bed97296d2cac84867c8017340c1:ios-backports/ios-game-fg30.patch > ios-game-fg30.patch
+          git fetch --no-tags origin de1501adb38631d290a111d7981143f029c100dd
+          git show de1501adb38631d290a111d7981143f029c100dd:ios-backports/ios-game-fg30.patch > ios-game-fg30.patch
           git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/ios-game-fg30.patch"
           git -C source/build/port-src apply "$GITHUB_WORKSPACE/ios-game-fg30.patch"
           grep -F 'CAFrameRateRangeMake(30,60,60)' source/build/port-src/src/engine/render/upscale/ios_frame_present.mm
