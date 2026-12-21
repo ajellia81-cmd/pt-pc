@@ -1,0 +1,1010 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 86ade28..8c07223 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -67,7 +67,9 @@ target_link_libraries(pt_engine PUBLIC pt_thirdparty SDL3::SDL3-static)
+ if(PT_IOS)
+   enable_language(OBJCXX)
+   set_property(TARGET pt_engine PROPERTY OBJCXX_STANDARD 23)
+-  target_sources(pt_engine PRIVATE src/engine/render/upscale/ios_metalfx.mm)
++  target_sources(pt_engine PRIVATE src/engine/render/upscale/ios_metalfx.mm src/engine/render/upscale/ios_frame_present.mm)
++  set_source_files_properties(src/engine/render/upscale/ios_frame_present.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
++  target_link_libraries(pt_engine PUBLIC "-framework QuartzCore" "-framework UIKit")
+   target_link_libraries(pt_engine PUBLIC "-framework MetalFX")
+ endif()
+ if(APPLE)
+diff --git a/src/engine/core/korean_text.h b/src/engine/core/korean_text.h
+index 16a9220..7850941 100644
+--- a/src/engine/core/korean_text.h
++++ b/src/engine/core/korean_text.h
+@@ -10,6 +10,9 @@ struct Text { std::string_view key, text; };
+ // The option screen itself is game UI, while these labels and the PC extension pages are supplied by the port.
+ // Keep the wording based on the English UI rather than machine-translated platform strings.
+ inline constexpr Text kMenu[] = {
++    {"pc_ios_frame_gen","프레임 생성"},
++    {"pc_note_ios_fg_unavailable","이 기기 또는 출력 경로에서는 프레임 생성을 사용할 수 없습니다."},
++    {"pc_note_ios_fg_linked","켜면 60 FPS로 설정합니다. 30 FPS를 선택하면 프레임 생성이 꺼집니다."},
+     {"pc_ios_hdr_note","지원 화면에서 밝은 부분의 범위를 넓힙니다. 재시작이 필요합니다."},
+     {"pc_ios_hdr_pending","재시작하면 적용됩니다. 지금은 이전 출력 모드를 사용 중입니다."},
+     {"pc_ios_hdr_no","이 기기 또는 출력 경로에서는 HDR을 사용할 수 없습니다."},
+diff --git a/src/engine/platform/frame_mode.h b/src/engine/platform/frame_mode.h
+index 1057246..0666b06 100644
+--- a/src/engine/platform/frame_mode.h
++++ b/src/engine/platform/frame_mode.h
+@@ -6,6 +6,16 @@ constexpr int ParseComparisonFrameLimit(std::string_view value) {
+     return value == "30" ? 30 : value == "60" ? 60 : 0;
+ }
+ constexpr int MobileFrameLimit(int saved) { return saved == 60 ? 60 : 30; }
++constexpr void SetMobileFrameGeneration(int& fps, bool& generation, bool enabled) {
++    generation = enabled;
++    if (enabled) fps = 60;
++}
++constexpr void SetMobileFrameLimit(int& fps, bool& generation, int requested) {
++    fps = MobileFrameLimit(requested);
++    if (fps == 30) generation = false;
++}
++constexpr bool UseMobileFrameGeneration(int fps, bool generation) { return fps == 60 && generation; }
++constexpr int MobileRenderLimit(int fps, bool generation_active) { return generation_active ? 30 : fps; }
+ constexpr int EffectiveFrameLimit(int saved, int comparison_override) {
+     return comparison_override ? comparison_override : saved;
+ }
+diff --git a/src/engine/platform/settings.cpp b/src/engine/platform/settings.cpp
+index d312ac3..7629801 100644
+--- a/src/engine/platform/settings.cpp
++++ b/src/engine/platform/settings.cpp
+@@ -111,6 +111,7 @@ bool LoadAppSettings(const std::filesystem::path& path, AppSettings& out) {
+     Read(v, "audio.sound_captions", out.audio.sound_captions);
+     Read(v, "display.fps_counter", out.display.fps_counter);
+     Read(v, "display.ios_hdr", out.display.ios_hdr);
++    Read(v, "display.ios_frame_gen", out.display.ios_frame_gen);
+     Read(v, "input.gamepad_sensitivity", out.input.gamepad_sensitivity);
+     out.input.gamepad_sensitivity = std::clamp(out.input.gamepad_sensitivity, 0.1f, 5.0f);
+     Read(v, "upscaling.upscaler", out.upscaling.upscaler);
+@@ -207,6 +208,7 @@ bool SaveAppSettings(const std::filesystem::path& path, const AppSettings& s) {
+     text << "; P.T. port settings. The in-game options (brightness, subtitles, camera inversion) live in the save data.\n\n"
+          << "[display]\n"
+          << "ios_hdr = " << s.display.ios_hdr << "\n"
++         << "ios_frame_gen = " << s.display.ios_frame_gen << "\n"
+          << "fps_counter = " << s.display.fps_counter << "\n"
+          << "width = " << s.display.width << "\n"
+          << "height = " << s.display.height << "\n"
+diff --git a/src/engine/platform/settings.h b/src/engine/platform/settings.h
+index a68b400..0d52683 100644
+--- a/src/engine/platform/settings.h
++++ b/src/engine/platform/settings.h
+@@ -23,6 +23,7 @@ struct AppSettings {
+         int letterbox = 0;
+         bool fps_counter = false;
+         bool ios_hdr = false;
++        bool ios_frame_gen = false;
+     } display;
+     struct Input {
+         float mouse_sensitivity = 1.0f;
+diff --git a/src/engine/render/renderer.cpp b/src/engine/render/renderer.cpp
+index 35e7dc1..8dc8ea5 100644
+--- a/src/engine/render/renderer.cpp
++++ b/src/engine/render/renderer.cpp
+@@ -302,6 +302,10 @@ void Renderer::Shutdown() {
+     if (!ctx_.device) {
+         return;
+     }
++#if PT_IOS
++    IosFrameClose(ios_fg_);
++    ios_fg_=nullptr;
++#endif
+     vkDeviceWaitIdle(ctx_.device);
+     if (imgui_ready_) {
+         ImGui_ImplVulkan_Shutdown();
+@@ -354,28 +358,55 @@ bool Renderer::BeginFrame(bool present) {
+         LogInfo("renderer: render size {}x{} (explicit render extent)", render_extent_.width, render_extent_.height);
+     }
+     presenting_ = window_ && present;
+-    if (presenting_) {
+-        if (swapchain_dirty_) {
+-            int w = 0;
+-            int h = 0;
+-            SDL_GetWindowSizeInPixels(window_, &w, &h);
+-            if (w == 0 || h == 0) {
+-                return false;
+-            }
+-            if (!ctx_.CreateSwapchain(static_cast<uint32_t>(w), static_cast<uint32_t>(h), settings_.vsync)) {
+-                return false;
+-            }
+-            DestroyTargets();
+-            if (render_extent_.width > 0 && render_extent_.height > 0) {
+-                if (!CreateTargets(render_extent_.width, render_extent_.height)) return false;
+-            } else {
+-                if (!CreateTargets(ctx_.swapchain.extent.width, ctx_.swapchain.extent.height)) return false;
+-            }
+-            if (imgui_ready_) {
+-                ImGui_ImplVulkan_SetMinImageCount(ctx_.swapchain.min_image_count);
+-            }
+-            swapchain_dirty_ = false;
++#if PT_IOS
++    ios_fg_slot_ = -1;
++    if (ios_fg_) {
++        const bool failed = IosFrameFailed(ios_fg_);
++        if (failed || !ios_fg_requested_ || (presenting_ && swapchain_dirty_)) {
++            ios_fg_failed_ = failed && ios_fg_requested_;
++            IosFrameClose(ios_fg_);
++            ios_fg_ = nullptr;
++            swapchain_dirty_ = true;
++            LogInfo("MetalFX frame generation: {}", failed ? "runtime failure; using native presentation" :
++                    !ios_fg_requested_ ? "disabled; using native presentation" : "rebuilding for surface change");
+         }
++    }
++#endif
++    if (presenting_ && swapchain_dirty_) {
++        int w = 0;
++        int h = 0;
++        SDL_GetWindowSizeInPixels(window_, &w, &h);
++        if (w == 0 || h == 0) {
++            return false;
++        }
++        if (!ctx_.CreateSwapchain(static_cast<uint32_t>(w), static_cast<uint32_t>(h), settings_.vsync)) {
++            return false;
++        }
++        DestroyTargets();
++        if (render_extent_.width > 0 && render_extent_.height > 0) {
++            if (!CreateTargets(render_extent_.width, render_extent_.height)) return false;
++        } else {
++            if (!CreateTargets(ctx_.swapchain.extent.width, ctx_.swapchain.extent.height)) return false;
++        }
++        if (imgui_ready_) {
++            ImGui_ImplVulkan_SetMinImageCount(ctx_.swapchain.min_image_count);
++        }
++        swapchain_dirty_ = false;
++    }
++#if PT_IOS
++    if (presenting_ && !ios_fg_ && ios_fg_requested_ && !ios_fg_failed_) {
++        ios_fg_ = IosFrameOpen(ctx_, window_);
++        ios_fg_failed_ = !ios_fg_;
++        LogInfo("MetalFX frame generation: {}", ios_fg_ ? "active on current surface" : "unavailable; using native presentation");
++    }
++    if (presenting_ && ios_fg_) {
++        const float bright = std::clamp(brightness_override_ > 0 ? brightness_override_ : output_brightness, 0.1f, 4.f);
++        ios_fg_slot_ = IosFrameReserve(ios_fg_, RenderExtent(), bright);
++        if (ios_fg_slot_ < 0) { IosFramePump(ios_fg_, 0.001); return false; }
++        presenting_ = false;
++    }
++#endif
++    if (presenting_) {
+         const VkResult acquire = ctx_.AcquireNextImage(frame.image_available, &image_index_);
+         ctx_.CheckDeviceLost(acquire, "swapchain acquire");
+         if (acquire == VK_NOT_READY || acquire == VK_TIMEOUT) {
+@@ -464,6 +495,17 @@ void Renderer::SplitForMetalFx(VkSemaphore signal, uint64_t value, VkSemaphore w
+     external_wait_.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+ }
+ 
++#if PT_IOS
++void Renderer::SetIosFrameGenRequested(bool requested) {
++    if (ios_fg_requested_ != requested) ios_fg_failed_ = false;
++    ios_fg_requested_ = requested;
++}
++
++void Renderer::IosFrameInputs(VkCommandBuffer cmd, RenderTarget& depth, RenderTarget& motion, const IosFrameMotion& info) {
++    if (ios_fg_slot_>=0) IosFrameRecordInputs(ios_fg_,ios_fg_slot_,cmd,depth,motion,info);
++}
++#endif
++
+ void Renderer::EndFrame(bool draw_ui) {
+     Frame& frame = frames_[frame_index_];
+     VkCommandBuffer cmd = Cmd();
+@@ -491,6 +533,62 @@ void Renderer::EndFrame(bool draw_ui) {
+     rendering.layerCount = 1;
+     rendering.colorAttachmentCount = 1;
+     rendering.pColorAttachments = &color;
++#if PT_IOS
++    if(ios_fg_slot_>=0) {
++        auto& color_out=IosFrameColor(ios_fg_,ios_fg_slot_);
++        auto& ui_out=IosFrameUi(ios_fg_,ios_fg_slot_);
++        const auto begin=[&](const vk::Image& dst, bool clear) {
++            vk::ImageBarrier(cmd,dst.image,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,0,VK_IMAGE_LAYOUT_UNDEFINED,
++                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
++            color.imageView=dst.view;
++            color.loadOp=clear?VK_ATTACHMENT_LOAD_OP_CLEAR:VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++            color.clearValue.color={{0,0,0,0}};
++            vkCmdBeginRendering(cmd,&rendering);
++        };
++        const auto finish=[&](const vk::Image& dst) {
++            vkCmdEndRendering(cmd);
++            vk::ImageBarrier(cmd,dst.image,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT,VK_IMAGE_LAYOUT_GENERAL);
++        };
++        vkCmdBeginRendering(cmd,&rendering);
++        Composite(cmd,composite_set_,0.f,extent);
++        vkCmdEndRendering(cmd);
++        vk::ImageBarrier(cmd,final_.image,VK_IMAGE_ASPECT_COLOR_BIT,VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
++            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
++            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        begin(color_out,false);
++        Composite(cmd,final_set_,1.f,extent);
++        finish(color_out);
++        begin(ui_out,true);
++        ios_separate_ui=true;
++        if(overlay) overlay(cmd,ui_out.view,extent);
++        ios_separate_ui=false;
++        if(draw_ui && imgui_ready_) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(),cmd);
++        finish(ui_out);
++        VkSemaphoreSubmitInfo ready=IosFrameSignal(ios_fg_,ios_fg_slot_);
++        VkCommandBufferSubmitInfo work{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
++        work.commandBuffer=cmd;
++        VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
++        submit.commandBufferInfoCount=1;
++        submit.pCommandBufferInfos=&work;
++        submit.signalSemaphoreInfoCount=1;
++        submit.pSignalSemaphoreInfos=&ready;
++        if(external_wait_.semaphore) {
++            submit.waitSemaphoreInfoCount=1;
++            submit.pWaitSemaphoreInfos=&external_wait_;
++        }
++        if(vkEndCommandBuffer(cmd)!=VK_SUCCESS) FatalError("MetalFX frame recording failed",true);
++        const auto result=vkQueueSubmit2(ctx_.queue,1,&submit,frame.in_flight);
++        ctx_.CheckDeviceLost(result,"MetalFX frame submit");
++        if(result!=VK_SUCCESS) FatalError("MetalFX frame submission failed",true);
++        IosFramePublish(ios_fg_,ios_fg_slot_);
++        ios_fg_slot_=-1;
++        final_ready_=false;
++        frame_index_=(frame_index_+1)%kFramesInFlight;
++        return;
++    }
++#endif
+     const vk::Image* hud = presenting_ && hudless && !xr ? hudless(image_index_) : nullptr;
+     vkCmdBeginRendering(cmd, &rendering);
+     Composite(cmd, composite_set_, 0.0f, extent);
+diff --git a/src/engine/render/renderer.h b/src/engine/render/renderer.h
+index f4c23cf..7bb3b3f 100644
+--- a/src/engine/render/renderer.h
++++ b/src/engine/render/renderer.h
+@@ -8,6 +8,9 @@
+ #include <vector>
+ 
+ #include "engine/render/vk_context.h"
++#if PT_IOS
++#include "engine/render/upscale/ios_frame_present.h"
++#endif
+ 
+ struct SDL_Window;
+ 
+@@ -53,6 +56,15 @@ public:
+     VkExtent2D RenderExtent() const { return {scene_color_.extent.width, scene_color_.extent.height}; }
+     uint32_t FrameIndex() const { return frame_index_; }
+     static constexpr uint32_t kFramesInFlight = 2;
++#if PT_IOS
++    bool IosFrameGenActive() const { return ios_fg_ != nullptr; }
++    bool IosFrameGenSupported() const { return IosFramePresentSupported(ctx_); }
++    void PumpIosFrameDisplay(double seconds) { IosFramePump(ios_fg_,seconds); }
++    void SetIosFrameGenRequested(bool requested);
++    bool ios_allow_midpoint = false;
++    bool ios_separate_ui = false;
++    void IosFrameInputs(VkCommandBuffer cmd, RenderTarget& depth, RenderTarget& motion, const IosFrameMotion& info);
++#endif
+     bool HdrActive() const { return ctx_.swapchain.hdr; }
+     VkFormat SceneColorFormat() const { return HdrActive() ? VK_FORMAT_R16G16B16A16_SFLOAT : kSceneColorFormat; }
+     static constexpr VkFormat kSceneColorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+@@ -105,6 +117,12 @@ private:
+     bool final_ready_ = false;
+     float brightness_override_ = 0.0f;
+ 
++#if PT_IOS
++    IosFramePresent* ios_fg_ = nullptr;
++    int ios_fg_slot_ = -1;
++    bool ios_fg_requested_ = false;
++    bool ios_fg_failed_ = false;
++#endif
+     vk::Image scene_color_;
+     vk::Image final_;
+     vk::Image output_;
+diff --git a/src/engine/render/scene_frame.cpp b/src/engine/render/scene_frame.cpp
+index dc60754..26ac37c 100644
+--- a/src/engine/render/scene_frame.cpp
++++ b/src/engine/render/scene_frame.cpp
+@@ -2424,6 +2424,17 @@ void SceneRenderer::Render(const Camera& camera, const std::vector<DrawItem>& it
+             RecordUpscaleInputs(cmd, main_view_);
+             EndLabel(cmd);
+         }
++#if PT_IOS
++        else if (renderer_->IosFrameGenActive() && renderer_->ios_allow_midpoint) {
++            RecordUpscaleInputs(cmd, main_view_, true);
++        }
++        if (renderer_->IosFrameGenActive() && renderer_->ios_allow_midpoint) {
++            const IosFrameMotion info{extent_, up_.enabled ? up_.jitter_pixels : glm::vec2(0),
++                dt, camera.near_plane, glm::degrees(camera.fov_y), up_.reset};
++            renderer_->IosFrameInputs(cmd, depth_, motion_, info);
++        }
++        if (!up_.enabled && renderer_->IosFrameGenActive()) up_.reset=false;
++#endif
+         Stamp(cmd, 8);
+         reflect_post_upscale_ = false;
+         if (toggles.local_reflections && lighting_->valid && lighting_->screen.local_reflections) {
+diff --git a/src/engine/render/scene_renderer.cpp b/src/engine/render/scene_renderer.cpp
+index cbb5730..43c0365 100644
+--- a/src/engine/render/scene_renderer.cpp
++++ b/src/engine/render/scene_renderer.cpp
+@@ -608,7 +608,11 @@ bool SceneRenderer::EnsureTargets(VkExtent2D extent, VkExtent2D output, bool ups
+         return false;
+     }
+     if (extent.width == extent_.width && extent.height == extent_.height && output.width == output_extent_.width &&
+-        output.height == output_extent_.height && upscaling == targets_upscaled_) {
++        output.height == output_extent_.height && upscaling == targets_upscaled_
++#if PT_IOS
++        && (!renderer_->IosFrameGenActive() || motion_.Valid())
++#endif
++    ) {
+         return true;
+     }
+     vkDeviceWaitIdle(device_);
+@@ -652,6 +656,11 @@ bool SceneRenderer::EnsureTargets(VkExtent2D extent, VkExtent2D output, bool ups
+     ok = ok && CreateTarget(mb_neighbour_, kPostFormat, mb_tile_[4].Extent(), color, c) &&
+          CreateTarget(mb_bake_, kPostFormat, {(output.width + 1) >> 1, (output.height + 1) >> 1}, color, c);
+     ok = ok && (!upscaling || CreateUpscaleTargets(extent, output));
++#if PT_IOS
++    if (ok && !upscaling && renderer_->IosFrameGenActive()) {
++        ok = CreateTarget(motion_, VK_FORMAT_R16G16_SFLOAT, extent, dumped, c);
++    }
++#endif
+     ok = ok && (!upscaling ||
+                 (CreateTarget(mirror_history_, kHdrFormat, extent, color | VK_IMAGE_USAGE_TRANSFER_DST_BIT, c) &&
+                  CreateTarget(mirror_temporal_, kHdrFormat, extent, color | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, c) &&
+diff --git a/src/engine/render/scene_renderer.h b/src/engine/render/scene_renderer.h
+index dc9837d..77f54fe 100644
+--- a/src/engine/render/scene_renderer.h
++++ b/src/engine/render/scene_renderer.h
+@@ -344,7 +344,7 @@ private:
+     void RecordSceneCopy(VkCommandBuffer cmd, RenderTarget& output);
+     void RecordDumpCopy(VkCommandBuffer cmd, RenderTarget& target, vk::Buffer& buffer);
+     void RecordEffects(VkCommandBuffer cmd, RenderTarget& output, SceneVfxContext context);
+-    void RecordUpscaleInputs(VkCommandBuffer cmd, const ViewSetup& view);
++    void RecordUpscaleInputs(VkCommandBuffer cmd, const ViewSetup& view, bool motion_only = false);
+     void RecordUpscale(VkCommandBuffer& cmd, float dt);
+     void ReadUpscaleTimestamps(FrameSlot& slot);
+ 
+diff --git a/src/engine/render/upscale/ios_frame_present.h b/src/engine/render/upscale/ios_frame_present.h
+new file mode 100644
+index 0000000..679ca0e
+--- /dev/null
++++ b/src/engine/render/upscale/ios_frame_present.h
+@@ -0,0 +1,26 @@
++#pragma once
++#include <glm/glm.hpp>
++#include "engine/render/vk_context.h"
++
++struct SDL_Window;
++namespace pt {
++struct RenderTarget;
++struct IosFrameMotion {
++    VkExtent2D extent{};
++    glm::vec2 jitter{};
++    float seconds{}, near_plane{}, fov_degrees{};
++    bool reset{};
++};
++struct IosFramePresent;
++bool IosFramePresentSupported(const vk::Context&);
++IosFramePresent* IosFrameOpen(vk::Context&, SDL_Window*);
++void IosFrameClose(IosFramePresent*);
++bool IosFrameFailed(const IosFramePresent*);
++int IosFrameReserve(IosFramePresent*, VkExtent2D, float brightness);
++void IosFramePump(IosFramePresent*, double seconds);
++void IosFrameRecordInputs(IosFramePresent*, int, VkCommandBuffer, RenderTarget&, RenderTarget&, const IosFrameMotion&);
++vk::Image& IosFrameColor(IosFramePresent*, int);
++vk::Image& IosFrameUi(IosFramePresent*, int);
++VkSemaphoreSubmitInfo IosFrameSignal(IosFramePresent*, int);
++void IosFramePublish(IosFramePresent*, int);
++}
+diff --git a/src/engine/render/upscale/ios_frame_present.mm b/src/engine/render/upscale/ios_frame_present.mm
+new file mode 100644
+index 0000000..899b58b
+--- /dev/null
++++ b/src/engine/render/upscale/ios_frame_present.mm
+@@ -0,0 +1,411 @@
++#define VK_USE_PLATFORM_METAL_EXT 1
++#import <UIKit/UIKit.h>
++#import <QuartzCore/QuartzCore.h>
++#import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
++#include <SDL3/SDL.h>
++#include "engine/render/upscale/ios_frame_present.h"
++#include "engine/render/render_util.h"
++#include "engine/core/log.h"
++#include <algorithm>
++#include <array>
++#include <memory>
++#include <atomic>
++#include <cmath>
++#include <utility>
++
++struct PtFrameDisplayCounts {
++    std::atomic<uint64_t> real{0}, midpoint{0}, lost{0};
++};
++
++namespace pt {
++class IosFrameSlot {
++public:
++    vk::Image color, ui, depth, motion;
++    id<MTLCommandBuffer> presentUse = nil, interpolateUse = nil;
++    IosFrameMotion inputs{};
++    uint64_t seq = 0, ready = 0;
++    bool acquired = false, has_motion = false;
++    float brightness = 1.f;
++};
++struct IosFramePresent;
++}
++
++@interface PTGameFrameLink : NSObject<CAMetalDisplayLinkDelegate>
++@property(nonatomic,assign) pt::IosFramePresent* owner;
++@end
++
++namespace pt {
++namespace {
++MTLPixelFormat MetalFormat(VkFormat f) {
++    switch(f) {
++    case VK_FORMAT_R8G8B8A8_UNORM: return MTLPixelFormatRGBA8Unorm;
++    case VK_FORMAT_R8G8B8A8_SRGB: return MTLPixelFormatRGBA8Unorm_sRGB;
++    case VK_FORMAT_B8G8R8A8_UNORM: return MTLPixelFormatBGRA8Unorm;
++    case VK_FORMAT_B8G8R8A8_SRGB: return MTLPixelFormatBGRA8Unorm_sRGB;
++    case VK_FORMAT_R16G16B16A16_SFLOAT: return MTLPixelFormatRGBA16Float;
++    default: return MTLPixelFormatInvalid;
++    }
++}
++PFN_vkExportMetalObjectsEXT Exporter(const vk::Context& ctx) {
++    if (!ctx.metal_objects || !ctx.device) return nullptr;
++    return reinterpret_cast<PFN_vkExportMetalObjectsEXT>(vkGetDeviceProcAddr(ctx.device, "vkExportMetalObjectsEXT"));
++}
++id<MTLDevice> Device(const vk::Context& ctx) {
++    auto fn = Exporter(ctx);
++    if (!fn) return nil;
++    VkExportMetalDeviceInfoEXT d{VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT};
++    VkExportMetalObjectsInfoEXT o{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT, &d};
++    fn(ctx.device, &o);
++    return d.mtlDevice;
++}
++bool Finished(id<MTLCommandBuffer> command) {
++    return !command || command.status>=MTLCommandBufferStatusCompleted;
++}
++constexpr size_t kFrameSlots=4;
++}
++
++struct IosFramePresent {
++    explicit IosFramePresent(vk::Context& c):ctx(c) {}
++    vk::Context& ctx;
++    PFN_vkExportMetalObjectsEXT exporter = nullptr;
++    VkSemaphore completion = VK_NULL_HANDLE;
++    uint64_t signal = 0, seq = 0, shownSeq = 0;
++    std::array<IosFrameSlot,kFrameSlots> slots;
++    __weak UIView* hostView = nil;
++    CAMetalLayer* layer = nil;
++    CAMetalDisplayLink* link = nil;
++    PTGameFrameLink* delegate = nil;
++    id<MTLDevice> device = nil;
++    id<MTLCommandQueue> display = nil, predict = nil;
++    id<MTLRenderPipelineState> blit = nil;
++    id<MTLFXFrameInterpolator> fx = nil;
++    id<MTLTexture> generated = nil;
++    id<MTLCommandBuffer> interpolating = nil;
++    VkExtent2D fmtExtent{}, fmtInput{};
++    int real = -1, middle = -1;
++    uint64_t middleSeq = 0;
++    double realAfter=0, lastCallback=0, nextLog=0;
++    bool failed=false, resetHistory=true;
++    double openedAt=CACurrentMediaTime(), lastRealSubmit=0;
++    std::shared_ptr<PtFrameDisplayCounts> counts = std::make_shared<PtFrameDisplayCounts>();
++
++    id<MTLTexture> Texture(const vk::Image& image) {
++        if (!image.image) return nil;
++        VkExportMetalTextureInfoEXT d{VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT};
++        d.image=image.image;
++        d.plane=VK_IMAGE_ASPECT_PLANE_0_BIT;
++        VkExportMetalObjectsInfoEXT o{VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECTS_INFO_EXT,&d};
++        exporter(ctx.device,&o);
++        return d.mtlTexture;
++    }
++    void Invalidate() {
++        resetHistory=true;
++        middle=-1;
++        generated=nil;
++        real=-1;
++        shownSeq=seq; lastCallback=0; openedAt=CACurrentMediaTime(); lastRealSubmit=0;
++    }
++    void StartPrediction(int current, uint64_t ready, double period) API_AVAILABLE(ios(26.0)) {
++        if (real<0 || middle>=0 || !Finished(interpolating) || period<0.014 || period>0.019) return;
++        IosFrameSlot& newer=slots[current];
++        auto& older=slots[real];
++        if (!newer.has_motion || newer.inputs.reset || newer.seq!=older.seq+1 || newer.ready>ready) {
++            resetHistory=true;
++            return;
++        }
++        auto& p=newer.inputs;
++        if (p.seconds<0.022f || p.seconds>0.055f) { resetHistory=true; return; }
++        auto c=Texture(newer.color), prev=Texture(older.color), depth=Texture(newer.depth), motion=Texture(newer.motion);
++        if (!c || !prev || !depth || !motion) return;
++        const auto format=MetalFormat(ctx.swapchain.format);
++        if (!fx || fmtInput.width!=p.extent.width || fmtInput.height!=p.extent.height ||
++                   fmtExtent.width!=c.width || fmtExtent.height!=c.height) {
++            auto* d=[MTLFXFrameInterpolatorDescriptor new];
++            d.colorTextureFormat=format; d.outputTextureFormat=format;
++            d.depthTextureFormat=MTLPixelFormatDepth32Float; d.motionTextureFormat=MTLPixelFormatRG16Float;
++            d.inputWidth=p.extent.width; d.inputHeight=p.extent.height;
++            d.outputWidth=c.width; d.outputHeight=c.height;
++            fx=[d newFrameInterpolatorWithDevice:device];
++            fmtInput=p.extent; fmtExtent={static_cast<uint32_t>(c.width),static_cast<uint32_t>(c.height)};
++            resetHistory=true;
++            if(!fx) { failed=true; return; }
++        }
++        auto* d=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:c.width height:c.height mipmapped:NO];
++        d.storageMode=MTLStorageModePrivate;
++        d.usage=MTLTextureUsageShaderRead|MTLTextureUsageShaderWrite|MTLTextureUsageRenderTarget;
++        id<MTLTexture> out=[device newTextureWithDescriptor:d];
++        id<MTLCommandBuffer> cb=[predict commandBuffer];
++        if (!out || !cb) return;
++        const auto permits=[](id<MTLTexture> t, MTLTextureUsage usage) {return (t.usage&usage)==usage;};
++        if (!permits(c,fx.colorTextureUsage)||!permits(prev,fx.colorTextureUsage)||!permits(motion,fx.motionTextureUsage)||
++            !permits(depth,fx.depthTextureUsage)||!permits(out,fx.outputTextureUsage)) {
++            failed=true;
++            return;
++        }
++        fx.colorTexture=c; fx.prevColorTexture=prev; fx.depthTexture=depth; fx.motionTexture=motion;
++        fx.depthReversed=YES;
++        fx.outputTexture=out; fx.motionVectorScaleX=p.extent.width; fx.motionVectorScaleY=p.extent.height;
++        fx.jitterOffsetX=0; fx.jitterOffsetY=0;
++        fx.deltaTime=p.seconds; fx.nearPlane=p.near_plane; fx.farPlane=100000.f;
++        fx.fieldOfView=p.fov_degrees; fx.aspectRatio=float(c.width)/std::max<NSUInteger>(1,c.height);
++        fx.shouldResetHistory=resetHistory;
++        [fx encodeToCommandBuffer:cb];
++        [cb commit];
++        resetHistory=false;
++        newer.interpolateUse=older.interpolateUse=interpolating=cb;
++        generated=out;
++        middle=current;
++        middleSeq=newer.seq;
++    }
++
++    void PredictReady() API_AVAILABLE(ios(26.0)) {
++        if (failed || real<0 || middle>=0 || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
++        uint64_t ready=0;
++        if(vkGetSemaphoreCounterValue(ctx.device,completion,&ready)!=VK_SUCCESS) {failed=true; return;}
++        for(int i=0;i<int(slots.size());++i) {
++            auto& s=slots[i];
++            if(!s.acquired && s.seq==shownSeq+1 && s.ready<=ready) {
++                StartPrediction(i,ready,1./60.);
++                return;
++            }
++        }
++    }
++    void OnDisplay(CAMetalDisplayLinkUpdate* update) API_AVAILABLE(ios(26.0)) {
++        @autoreleasepool {
++        if (failed || UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) {
++            Invalidate(); return;
++        }
++        if (hostView) layer.frame=hostView.bounds;
++        uint64_t ready=0;
++        if(vkGetSemaphoreCounterValue(ctx.device,completion,&ready)!=VK_SUCCESS) { failed=true; return; }
++        int next=-1;
++        unsigned ready_count=0;
++        for(int i=0;i<int(slots.size());++i) {
++            auto& s=slots[i];
++            if(!s.acquired && s.seq>shownSeq && s.ready<=ready) {
++                ++ready_count;
++                if(next<0 || slots[next].seq>s.seq) next=i;
++            }
++        }
++        double target=update.targetPresentationTimestamp;
++        double period=lastCallback>0?target-lastCallback:0;
++        lastCallback=target;
++        // Keep one render ahead so a midpoint can be made before its display slot.
++        // Start with a bounded lookahead; never wait for a midpoint on a real slot.
++        if (real<0 && ready_count<2 && CACurrentMediaTime()-openedAt<0.15) return;
++        bool due=real<0 || target+0.001>=realAfter;
++        // Discard a generation result when its real successor arrives or its slot expires.
++        if (middle>=0 && (due || next!=middle || slots[middle].seq!=middleSeq)) {
++            middle=-1; generated=nil; resetHistory=true;
++        }
++        bool showMiddle=!due && middle>=0 && interpolating.status==MTLCommandBufferStatusCompleted &&
++                        CACurrentMediaTime()+0.001<update.targetTimestamp;
++        if (!showMiddle && (!due || next<0)) {
++            if (!due && next>=0) StartPrediction(next,ready,period);
++            return;
++        }
++        int index=showMiddle?middle:next;
++        auto& source=slots[index];
++        id<MTLTexture> image=showMiddle?generated:Texture(source.color);
++        id<MTLTexture> ui=Texture(source.ui);
++        id<CAMetalDrawable> drawable=update.drawable;
++        if (!image || !ui) {failed=true; return;}
++        if (!drawable) return;
++        id<MTLCommandBuffer> cb=[display commandBuffer];
++        auto* pass=[MTLRenderPassDescriptor renderPassDescriptor];
++        pass.colorAttachments[0].texture=drawable.texture;
++        pass.colorAttachments[0].loadAction=MTLLoadActionDontCare;
++        pass.colorAttachments[0].storeAction=MTLStoreActionStore;
++        id<MTLRenderCommandEncoder> enc=[cb renderCommandEncoderWithDescriptor:pass];
++        if (!enc) { failed=true; return; }
++        [enc setRenderPipelineState:blit];
++        [enc setFragmentTexture:image atIndex:0];
++        [enc setFragmentTexture:ui atIndex:1];
++        const float params[4]={source.brightness,ctx.swapchain.hdr?1.f:0.f,float(image.width)/float(image.height),float(drawable.texture.width)/float(drawable.texture.height)};
++        [enc setFragmentBytes:params length:sizeof(params) atIndex:0];
++        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
++        [enc endEncoding];
++        auto tally=counts;
++        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
++            if (d.presentedTime<=0) ++tally->lost;
++            else if (showMiddle) ++tally->midpoint;
++            else ++tally->real;
++        }];
++        [cb commit];
++        [drawable present]; // The display link owns the timing; do not use presentAtTime.
++        source.presentUse=cb;
++        if (showMiddle) { middle=-1; generated=nil; }
++        else {
++            real=index; shownSeq=source.seq; lastRealSubmit=CACurrentMediaTime();
++            realAfter=target+1.0/30.0;
++            PredictReady();
++        }
++        if(target>=nextLog) {
++            LogInfo("MetalFX frame gen: actual real {}, midpoint {}, not presented {} (cumulative)",tally->real.load(),tally->midpoint.load(),tally->lost.load());
++            nextLog=target+5;
++        }
++        }
++    }
++};
++
++bool IosFramePresentSupported(const vk::Context& ctx) {
++    if (@available(iOS 26.0,*)) {
++        auto device=Device(ctx);
++        return device && MetalFormat(ctx.swapchain.format)!=MTLPixelFormatInvalid &&
++            [MTLFXFrameInterpolatorDescriptor supportsDevice:device];
++    }
++    return false;
++}
++
++IosFramePresent* IosFrameOpen(vk::Context& ctx, SDL_Window* window) {
++    if (!window || !NSThread.isMainThread || !IosFramePresentSupported(ctx)) return nullptr;
++    if (@available(iOS 26.0,*)) {
++        UIWindow* win=(__bridge UIWindow*)SDL_GetPointerProperty(SDL_GetWindowProperties(window),SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER,nullptr);
++        UIView* host=win.rootViewController.view;
++        if (!host) return nullptr;
++        std::unique_ptr<IosFramePresent> p=std::make_unique<IosFramePresent>(ctx);
++        p->hostView=host; p->device=Device(ctx); p->exporter=Exporter(ctx);
++        p->display=[p->device newCommandQueue]; p->predict=[p->device newCommandQueue];
++        NSString* source=@"#include <metal_stdlib>\n"
++          "using namespace metal; struct V {float4 p [[position]]; float2 uv;};"
++          "vertex V v(uint i [[vertex_id]]) { float2 u=float2((i<<1)&2,i&2); V o; o.p=float4(u.x*2-1,1-u.y*2,0,1); o.uv=u; return o; }"
++          "fragment float4 f(V v [[stage_in]], texture2d<float> c [[texture(0)]], texture2d<float> u [[texture(1)]], constant float4& cfg [[buffer(0)]]) {"
++          "constexpr sampler s(filter::linear); float2 scale=float2(min(1.0f,cfg.z/cfg.w),min(1.0f,cfg.w/cfg.z));"
++          "float2 uv=(v.uv-.5f)/scale+.5f; if(any(uv<0.0f)||any(uv>1.0f)) return float4(0,0,0,1);"
++          "float4 hud=u.sample(s,uv); float3 rgb=c.sample(s,uv).rgb;"
++          "if(hud.a>0.0f) { float3 straight=pow(clamp(hud.rgb/hud.a,0.0f,1.0f),float3(1.0f/cfg.x));"
++          "if(cfg.y>0.) straight=select(straight/12.92f,pow((straight+.055f)/1.055f,2.4f),straight>.04045f);"
++          "rgb=rgb*(1.0f-hud.a)+straight*hud.a; } else {rgb+=hud.rgb;}"
++          "return float4(rgb,1.);}";
++        NSError* error=nil;
++        auto lib=[p->device newLibraryWithSource:source options:nil error:&error];
++        MTLRenderPipelineDescriptor* desc=[MTLRenderPipelineDescriptor new];
++        desc.vertexFunction=[lib newFunctionWithName:@"v"]; desc.fragmentFunction=[lib newFunctionWithName:@"f"];
++        const auto renderFormat=MetalFormat(ctx.swapchain.format);
++        const auto fmt=renderFormat==MTLPixelFormatRGBA8Unorm?MTLPixelFormatBGRA8Unorm:
++            renderFormat==MTLPixelFormatRGBA8Unorm_sRGB?MTLPixelFormatBGRA8Unorm_sRGB:renderFormat;
++        desc.colorAttachments[0].pixelFormat=fmt;
++        if (lib) p->blit=[p->device newRenderPipelineStateWithDescriptor:desc error:&error];
++        if (!p->display || !p->predict || !p->blit) { NSLog(@"P.T. frame presentation: %@",error); return nullptr; }
++        VkSemaphoreTypeCreateInfo type{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
++        type.semaphoreType=VK_SEMAPHORE_TYPE_TIMELINE;
++        VkSemaphoreCreateInfo info{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,&type};
++        if (vkCreateSemaphore(ctx.device,&info,nullptr,&p->completion)!=VK_SUCCESS) return nullptr;
++        p->layer=[CAMetalLayer layer]; p->layer.device=p->device; p->layer.pixelFormat=fmt;
++        p->layer.maximumDrawableCount=3; p->layer.frame=host.bounds;
++        p->layer.drawableSize=CGSizeMake(ctx.swapchain.extent.width,ctx.swapchain.extent.height);
++        auto space=CGColorSpaceCreateWithName(ctx.swapchain.hdr?kCGColorSpaceExtendedLinearSRGB:kCGColorSpaceSRGB);
++        p->layer.colorspace=space;
++        if(space) CGColorSpaceRelease(space);
++        p->layer.wantsExtendedDynamicRangeContent=ctx.swapchain.hdr;
++        p->link=[[CAMetalDisplayLink alloc] initWithMetalLayer:p->layer];
++        if (!p->link) {vkDestroySemaphore(ctx.device,p->completion,nullptr); return nullptr;}
++        p->delegate=[PTGameFrameLink new]; p->delegate.owner=p.get(); p->link.delegate=p->delegate;
++        p->link.preferredFrameLatency=1;
++        p->link.preferredFrameRateRange=CAFrameRateRangeMake(30,60,60);
++        [host.layer addSublayer:p->layer];
++        [p->link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
++        return p.release();
++    }
++    return nullptr;
++}
++void IosFrameClose(IosFramePresent* p) {
++    if(!p) return;
++    if (@available(iOS 26.0,*)) { [p->link invalidate]; p->delegate.owner=nullptr; }
++    [p->layer removeFromSuperlayer];
++    vkDeviceWaitIdle(p->ctx.device);
++    for(auto& s:p->slots) {
++        [s.presentUse waitUntilCompleted]; [s.interpolateUse waitUntilCompleted];
++        for(auto* image:{&s.color,&s.ui,&s.depth,&s.motion}) p->ctx.DestroyImage(*image);
++    }
++    vkDestroySemaphore(p->ctx.device,p->completion,nullptr);
++    delete p;
++}
++bool IosFrameFailed(const IosFramePresent* p) {
++    if (!p) return false;
++    if (p->failed) return true;
++    return UIApplication.sharedApplication.applicationState==UIApplicationStateActive &&
++        p->seq>4 && CACurrentMediaTime()-(p->lastRealSubmit>0?p->lastRealSubmit:p->openedAt)>2.0;
++}
++int IosFrameReserve(IosFramePresent* p,VkExtent2D size,float brightness) {
++    if(!p || p->failed || !size.width || !size.height) return -1;
++    uint64_t ready=0;
++    if(vkGetSemaphoreCounterValue(p->ctx.device,p->completion,&ready)!=VK_SUCCESS) {p->failed=true; return -1;}
++    for(int i=0;i<int(p->slots.size());++i) {
++        auto& s=p->slots[i];
++        if(i==p->real || i==p->middle || s.acquired || s.ready>ready || !Finished(s.presentUse) || !Finished(s.interpolateUse)) continue;
++        if(s.seq>p->shownSeq) continue; // retain queued real frames in sequence
++        auto alloc=[&](vk::Image& image) {
++            if(image.extent.width==size.width && image.extent.height==size.height) return true;
++            p->ctx.DestroyImage(image);
++            return p->ctx.CreateImage(image,p->ctx.swapchain.format,{size.width,size.height,1},
++                VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++        };
++        if(!alloc(s.color) || !alloc(s.ui)) {p->failed=true; return -1;}
++        s.acquired=true; s.seq=0; s.has_motion=false; s.brightness=brightness;
++        return i;
++    }
++    return -1;
++}
++void IosFramePump(IosFramePresent* p,double seconds) {
++    if(!p) return;
++    if(@available(iOS 26.0,*)) {
++        const double end=CACurrentMediaTime()+seconds;
++        do {
++            @autoreleasepool {
++                p->PredictReady();
++                CFRunLoopRunInMode(kCFRunLoopDefaultMode, std::clamp(end-CACurrentMediaTime(),0.,0.001), true);
++            }
++        } while(CACurrentMediaTime()<end);
++    }
++}
++void IosFrameRecordInputs(IosFramePresent* p,int i,VkCommandBuffer cmd,RenderTarget& depth,RenderTarget& motion,const IosFrameMotion& input) {
++    if(!p || i<0 || !depth.Valid() || !motion.Valid() || depth.Extent().width!=input.extent.width ||
++       depth.Extent().height!=input.extent.height || motion.Extent().width!=input.extent.width ||
++       motion.Extent().height!=input.extent.height || input.reset) return;
++    auto& s=p->slots[i];
++    auto alloc=[&](vk::Image& dst, const RenderTarget& src, VkImageUsageFlags extra) {
++        if(dst.extent.width==src.Extent().width && dst.extent.height==src.Extent().height) return true;
++        p->ctx.DestroyImage(dst);
++        return p->ctx.CreateImage(dst,src.image.format,src.image.extent,
++          VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|extra,1,1,src.aspect);
++    };
++    if(!alloc(s.depth,depth,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)||
++       !alloc(s.motion,motion,VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) return;
++    const auto copy=[&](vk::Image& dst, RenderTarget& src) {
++        const auto old=src.layout;
++        UseTargets(cmd,{{&src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL}});
++        vk::ImageBarrier(cmd,dst.image,src.aspect,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,0,VK_IMAGE_LAYOUT_UNDEFINED,
++            VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        VkImageCopy region{};
++        region.srcSubresource=region.dstSubresource={src.aspect,0,0,1};
++        region.extent=src.image.extent;
++        vkCmdCopyImage(cmd,src.image.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,dst.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
++        vk::ImageBarrier(cmd,dst.image,src.aspect,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,
++            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,VK_ACCESS_2_MEMORY_READ_BIT,VK_IMAGE_LAYOUT_GENERAL);
++        UseTargets(cmd,{{&src,old}});
++    };
++    copy(s.depth,depth); copy(s.motion,motion);
++    s.inputs=input; s.has_motion=true;
++}
++vk::Image& IosFrameColor(IosFramePresent* p,int i) {return p->slots[i].color;}
++vk::Image& IosFrameUi(IosFramePresent* p,int i) {return p->slots[i].ui;}
++VkSemaphoreSubmitInfo IosFrameSignal(IosFramePresent* p,int i) {
++    auto& s=p->slots[i];
++    s.ready=++p->signal;
++    VkSemaphoreSubmitInfo out{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
++    out.semaphore=p->completion; out.value=s.ready; out.stageMask=VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++    return out;
++}
++void IosFramePublish(IosFramePresent* p,int i) {
++    auto& s=p->slots[i];
++    s.seq=++p->seq; s.acquired=false;
++}
++}
++@implementation PTGameFrameLink
++- (void)metalDisplayLink:(CAMetalDisplayLink*)link needsUpdate:(CAMetalDisplayLinkUpdate*)update {
++    (void)link;
++    if (@available(iOS 26.0,*)) { if(self.owner) self.owner->OnDisplay(update); }
++}
++@end
+diff --git a/src/engine/render/upscale/scene_upscale.cpp b/src/engine/render/upscale/scene_upscale.cpp
+index a6148df..ab0a62d 100644
+--- a/src/engine/render/upscale/scene_upscale.cpp
++++ b/src/engine/render/upscale/scene_upscale.cpp
+@@ -345,7 +345,7 @@ void SceneRenderer::RecordOpaqueSnapshot(VkCommandBuffer cmd, RenderTarget& outp
+     BeginPass(cmd, extent_, {{&output, false, {}}}, &depth_, true, false);
+ }
+ 
+-void SceneRenderer::RecordUpscaleInputs(VkCommandBuffer cmd, const ViewSetup& view) {
++void SceneRenderer::RecordUpscaleInputs(VkCommandBuffer cmd, const ViewSetup& view, bool motion_only) {
+     FrameSlot& slot = slots_[renderer_->FrameIndex()];
+     vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, slot.upscale_queries, 0);
+     UseTargets(cmd, {{&depth_, VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL}, {&motion_, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}});
+@@ -375,6 +375,7 @@ void SceneRenderer::RecordUpscaleInputs(VkCommandBuffer cmd, const ViewSetup& vi
+         vkCmdDrawIndexed(cmd, sub.index_count, 1, sub.first_index, sub.vertex_offset, 0);
+     }
+     vkCmdEndRendering(cmd);
++    if (motion_only) return;
+     UseTargets(cmd, {{&motion_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                      {&hdr_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                      {&opaque_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+diff --git a/src/game/ui/game_ui.cpp b/src/game/ui/game_ui.cpp
+index 35ac663..b90b5de 100644
+--- a/src/game/ui/game_ui.cpp
++++ b/src/game/ui/game_ui.cpp
+@@ -827,7 +827,11 @@ void GameUi::Record(VkCommandBuffer cmd, VkImageView target, VkExtent2D extent)
+     }
+     ui::UiBatch& batch = *batch_;
+     batch.Begin(extent);
+-    batch.SetCoverageAlpha(vr_hud_);
++    batch.SetCoverageAlpha(vr_hud_
++#if PT_IOS
++                           || (renderer_ && renderer_->ios_separate_ui)
++#endif
++    );
+     const UiCanvas canvas = UiCanvas::Fit(extent);
+     canvas_ = canvas;
+     canvas_ready_ = true;
+diff --git a/src/game/ui/pc_settings.cpp b/src/game/ui/pc_settings.cpp
+index 1106be2..b194474 100644
+--- a/src/game/ui/pc_settings.cpp
++++ b/src/game/ui/pc_settings.cpp
+@@ -16,6 +16,9 @@ struct Entry {
+ };
+ 
+ constexpr Entry kTexts[] = {
++    {"pc_ios_frame_gen", {"Frame generation"}},
++    {"pc_note_ios_fg_unavailable", {"Frame generation is unavailable on this device or output path."}},
++    {"pc_note_ios_fg_linked", {"Enabling sets 60 FPS. Selecting 30 FPS turns frame generation off."}},
+     {"pc_ios_hdr_note", {"Extends highlights on supported displays. Restart required."}},
+     {"pc_ios_hdr_pending", {"Restart to apply. The previous output mode is still active."}},
+     {"pc_ios_hdr_no", {"HDR is unavailable on this device or output path."}},
+diff --git a/src/main.cpp b/src/main.cpp
+index f55905e..2684317 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1704,6 +1704,11 @@ public:
+                        !supported_hdr ? "pc_ios_hdr_no" : pending_hdr ? "pc_ios_hdr_pending" : "pc_ios_hdr_note");
+         hdr.enabled = supported_hdr;
+         display.rows.push_back(std::move(hdr));
++        const bool fg_supported = app_.options.fps_limit_override != 30 && app_.renderer.IosFrameGenSupported();
++        auto ios_fg_row = Row(kIosFrameGen, "pc_ios_frame_gen", OffOn(), fg_supported && s.display.ios_frame_gen,
++                      !fg_supported ? "pc_note_ios_fg_unavailable" : "pc_note_ios_fg_linked");
++        ios_fg_row.enabled = fg_supported;
++        display.rows.push_back(std::move(ios_fg_row));
+ #endif
+         display.rows.push_back(Row(kFocusPause, "pc_focus_pause", OffOn(), s.display.pause_on_focus_loss ? 1 : 0, "pc_note_focus_pause"));
+         display.rows.push_back(Row(kFocusMute, "pc_focus_mute", OffOn(), s.display.mute_in_background ? 1 : 0, "pc_note_focus_mute"));
+@@ -1917,6 +1922,12 @@ public:
+             s.vr.turn = std::clamp(value, 0, 1);
+             break;
+ #if PT_IOS
++        case kIosFrameGen:
++            if (value && (app_.options.fps_limit_override == 30 || !app_.renderer.IosFrameGenSupported())) return;
++            pt::SetMobileFrameGeneration(s.display.fps_limit, s.display.ios_frame_gen, value != 0);
++            app_.renderer.SetIosFrameGenRequested(pt::UseMobileFrameGeneration(
++                pt::EffectiveFrameLimit(s.display.fps_limit, app_.options.fps_limit_override), s.display.ios_frame_gen));
++            break;
+         case kIosHdr:
+             if (!app_.renderer.Context().ios_hdr_supported) return;
+             s.display.ios_hdr = value != 0;
+@@ -1931,7 +1942,14 @@ public:
+         }
+ #endif
+         case kFrameLimit:
+-            if (!app_.options.fps_limit_override) s.display.fps_limit = value == 1 ? 60 : 30;
++            if (!app_.options.fps_limit_override) {
++#if PT_IOS
++                pt::SetMobileFrameLimit(s.display.fps_limit, s.display.ios_frame_gen, value == 1 ? 60 : 30);
++                app_.renderer.SetIosFrameGenRequested(pt::UseMobileFrameGeneration(s.display.fps_limit, s.display.ios_frame_gen));
++#else
++                s.display.fps_limit = value == 1 ? 60 : 30;
++#endif
++            }
+             break;
+         case kVsync:
+             s.display.vsync = value == 1;
+@@ -2375,7 +2393,7 @@ private:
+         kLoopBrowser, kExtras, kFreecam, kPhotoMode, kStreetWalk, kStreetRestart, kStreetLeave, kLoopLock, kThirdPerson, kSpeedrun, kLiveSplit, kRunMenu, kRunReal, kRunGame, kRunBest,
+         kArchive, kArchiveLock,
+         kVr, kVrMode, kVrFlashlight, kVrTurn,
+-        kFrameLimit, kSoundCaptions, kFpsCounter, kMicButton, kPadSensitivity, kIosMetalFx, kIosHdr,
++        kFrameLimit, kSoundCaptions, kFpsCounter, kMicButton, kPadSensitivity, kIosMetalFx, kIosHdr, kIosFrameGen,
+         kLoopFirst = 1000,
+         kRunSplitFirst = 3000,
+         kModFirst = 2000,
+@@ -4216,7 +4234,13 @@ int RunGame(App& app, pt::Vfs& vfs) {
+ #endif
+             if (app.settings.display.fps_counter) {
+                 const auto size = ImGui::GetIO().DisplaySize;
+-                const auto text = std::format("{:.0f} FPS", ImGui::GetIO().Framerate);
++                const auto text = std::format("{:.0f} FPS{}", ImGui::GetIO().Framerate,
++#if PT_IOS
++                                              app.renderer.IosFrameGenActive() ? " (render)" : ""
++#else
++                                              ""
++#endif
++                );
+                 ImGui::GetForegroundDrawList()->AddText(ImVec2(std::max(0.0f, size.x - 125.0f), 15), IM_COL32_WHITE, text.c_str());
+             }
+             ImGui::Render();
+@@ -4387,6 +4411,10 @@ int RunGame(App& app, pt::Vfs& vfs) {
+             if (dump_targets && !shots.empty()) {
+                 app.scene.RequestTargetDump();
+             }
++#if PT_IOS
++            app.renderer.ios_allow_midpoint = !game.Paused() && !(ui_ready && ui.MenuOpen()) &&
++                !show_settings && !photo_mode && !theater && !view.Demos().CameraParams();
++#endif
+             const auto part_t4 = std::chrono::steady_clock::now();
+             app.scene.Render(camera, draw_items, lighting, dt);
+             take_reflection_readback(view);
+@@ -4513,7 +4541,12 @@ int RunGame(App& app, pt::Vfs& vfs) {
+                             "fps limit {}, floor {}{}",
+                             status_frames / status_seconds, status_gpu / std::max<uint64_t>(status_frames, 1), used / 1048576.0,
+                             budget / 1048576.0, render_extent.width, render_extent.height, app.settings.upscaling.upscaler,
+-                            app.settings.upscaling.quality, app.settings.upscaling.frame_generation,
++                            app.settings.upscaling.quality,
++#if PT_IOS
++                            app.renderer.IosFrameGenActive() ? "metalfx" : "off",
++#else
++                            app.settings.upscaling.frame_generation,
++#endif
+                             app.settings.display.vsync ? "on" : "off", pt::EffectiveFrameLimit(app.settings.display.fps_limit, options.fps_limit_override), game.Floor().CurrentFloorName(),
+                             ui_ready && ui.MenuOpen() ? ", menu open" : "");
+ #if PT_IOS
+@@ -4532,8 +4565,12 @@ int RunGame(App& app, pt::Vfs& vfs) {
+         if (app.window && !vr) {
+             constexpr int kMenuFpsCap = 60;
+             static std::chrono::steady_clock::time_point frame_deadline{};
++            static int prior_cap = 0;
+             const bool menu = ((ui_ready && ui.MenuOpen()) || show_settings || game.Paused()) && !photo_mode;
+             int cap = pt::EffectiveFrameLimit(app.settings.display.fps_limit, options.fps_limit_override);
++#if PT_IOS
++            cap = pt::MobileRenderLimit(cap, app.renderer.IosFrameGenActive());
++#endif
+             if (menu) {
+                 cap = cap > 0 ? std::min(cap, kMenuFpsCap) : kMenuFpsCap;
+             }
+@@ -4552,6 +4589,7 @@ int RunGame(App& app, pt::Vfs& vfs) {
+             if (reflex_paced) {
+                 cap = 0;
+             }
++            if (cap != prior_cap) { frame_deadline = {}; prior_cap = cap; }
+             if (cap > 0) {
+                 const auto period = std::chrono::nanoseconds(1000000000LL / cap);
+                 const auto now = std::chrono::steady_clock::now();
+@@ -4561,6 +4599,10 @@ int RunGame(App& app, pt::Vfs& vfs) {
+                 frame_deadline += period;
+                 const auto wait = std::chrono::duration_cast<std::chrono::nanoseconds>(frame_deadline - std::chrono::steady_clock::now());
+                 if (wait.count() > 0) {
++#if PT_IOS
++                    if (app.renderer.IosFrameGenActive()) app.renderer.PumpIosFrameDisplay(wait.count()*1.0e-9);
++                    else
++#endif
+                     SDL_DelayPrecise(static_cast<Uint64>(wait.count()));
+                 }
+             } else {
+@@ -4800,7 +4842,10 @@ int main(int argc, char** argv) {
+         }
+ #if PT_IOS
+         app.settings.network.check_updates = false;
+-        app.settings.display.fps_limit = pt::MobileFrameLimit(app.settings.display.fps_limit);
++        // Migrate previous builds' saved ON/30 combination to the new ON/60 mode.
++        auto& display = app.settings.display;
++        display.fps_limit = pt::MobileFrameLimit(display.fps_limit);
++        pt::SetMobileFrameGeneration(display.fps_limit, display.ios_frame_gen, display.ios_frame_gen);
+         app.settings.display.width = 1920;
+         app.settings.display.height = 1080;
+         app.settings.display.pause_on_focus_loss = true;
+@@ -4871,6 +4916,8 @@ int main(int argc, char** argv) {
+     }
+ #if PT_IOS
+     app.renderer.Context().want_ios_hdr = app.settings.display.ios_hdr && !app.xr;
++    app.renderer.SetIosFrameGenRequested(!app.xr && !options.headless && pt::UseMobileFrameGeneration(
++        pt::EffectiveFrameLimit(app.settings.display.fps_limit, options.fps_limit_override), app.settings.display.ios_frame_gen));
+ #endif
+     app.renderer.Context().hooks = &pt::UpscaleHost::Get();
+     app.scene.upscale = UpscaleFromApp(app.settings);
