@@ -16,7 +16,7 @@ enum { W=320, H=180, Count=24 };
 @implementation PTProbe {
     PTView *_surface;
     UILabel *_status;
-    UISegmentedControl *_mode;
+    UISegmentedControl *_mode, *_latency;
     NSMutableString *_trace;
     uint64_t _callback;
     NSUInteger _submittedReal, _submittedGenerated, _noTimestamp;
@@ -107,19 +107,25 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     _status.backgroundColor=[UIColor colorWithWhite:0 alpha:0.8];
     [self.view addSubview:_status];
     _trace=[NSMutableString string];
-    _mode=[[UISegmentedControl alloc] initWithItems:@[@"Off",@"Precomputed",@"MetalFX"]];
-    _mode.frame=CGRectMake(20,168,236,36);
+    _mode=[[UISegmentedControl alloc] initWithItems:@[@"Off",@"Precomputed",@"MetalFX",@"Raw 120"]];
+    _mode.frame=CGRectMake(20,168,344,36);
     _mode.backgroundColor=UIColor.systemGray5Color;
     _mode.selectedSegmentIndex=0;
     [self.view addSubview:_mode];
     [_mode setEnabled:NO forSegmentAtIndex:2];
     [_mode addTarget:self action:@selector(toggle) forControlEvents:UIControlEventValueChanged];
     UIButton *share=[UIButton buttonWithType:UIButtonTypeSystem];
-    share.frame=CGRectMake(264,168,106,36);
+    share.frame=CGRectMake(239,211,125,36);
     share.backgroundColor=UIColor.systemGray5Color;
     [share setTitle:@"Share trace" forState:UIControlStateNormal];
     [share addTarget:self action:@selector(shareTrace:) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:share];
+    _latency=[[UISegmentedControl alloc] initWithItems:@[@"Latency 1",@"Latency 2"]];
+    _latency.frame=CGRectMake(20,211,211,36);
+    _latency.backgroundColor=UIColor.systemGray5Color;
+    _latency.selectedSegmentIndex=0;
+    [self.view addSubview:_latency];
+    [_latency addTarget:self action:@selector(toggle) forControlEvents:UIControlEventValueChanged];
     _gpu=MTLCreateSystemDefaultDevice();
     if (!_gpu) { _status.text=@"Metal device unavailable"; return; }
     _predict=[_gpu newCommandQueue]; _display=[_gpu newCommandQueue];
@@ -137,6 +143,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     [_mode setEnabled:_fx!=nil forSegmentAtIndex:2];
     CAMetalLayer *layer=(CAMetalLayer *)_surface.layer;
     layer.device=_gpu; layer.pixelFormat=MTLPixelFormatBGRA8Unorm;
+    layer.maximumDrawableCount=3;
     _link=[[CAMetalDisplayLink alloc] initWithMetalLayer:layer];
     _link.delegate=self; _link.preferredFrameLatency=1;
     NSInteger maxHz=self.view.window.windowScene.screen.maximumFramesPerSecond;
@@ -154,8 +161,8 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     ((CAMetalLayer *)_surface.layer).drawableSize=CGSizeMake(_surface.bounds.size.width*scale,_surface.bounds.size.height*scale);
 }
 - (void)record:(NSString *)event frame:(uint64_t)frame at:(CFTimeInterval)time extra:(NSString *)extra {
-    if (_trace.length>350000) {
-        NSRange newline=[_trace rangeOfString:@"\n" options:0 range:NSMakeRange(70000,_trace.length-70000)];
+    if (_trace.length>4000000) {
+        NSRange newline=[_trace rangeOfString:@"\n" options:0 range:NSMakeRange(500000,_trace.length-500000)];
         if(newline.location!=NSNotFound) [_trace deleteCharactersInRange:NSMakeRange(0,NSMaxRange(newline))];
     }
     [_trace appendFormat:@"%.6f,%llu,%ld,%llu,%llu,%@,%@\n",time,(unsigned long long)_epoch,
@@ -174,7 +181,9 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     _realShown=0; _generatedShown=0; _generatedDone=0; _start=0;
     _rateAccumulator=0; _lastTarget=0; _lastCallback=0; _rateSamples=0;
     _submittedReal=0; _submittedGenerated=0; _noTimestamp=0;
-    [self record:@"reset" frame:0 at:CACurrentMediaTime() extra:nil];
+    _link.preferredFrameLatency=_latency.selectedSegmentIndex==1 ? 2 : 1;
+    [self record:@"reset" frame:0 at:CACurrentMediaTime() extra:
+        [NSString stringWithFormat:@"latency=%.1f",(double)_link.preferredFrameLatency]];
 }
 - (void)suspend { _link.paused=YES; [self toggle]; }
 - (void)resume { _link.paused=NO; }
@@ -242,7 +251,8 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
         ++_rateSamples;
     }
     _lastTarget=target;
-    const BOOL on=_mode.selectedSegmentIndex!=0 && !(_mode.selectedSegmentIndex==2 && _fault);
+    const BOOL raw=_mode.selectedSegmentIndex==3;
+    const BOOL on=_mode.selectedSegmentIndex==1 || (_mode.selectedSegmentIndex==2 && !_fault);
     // At low refresh, prioritize real frames on every callback.
     const BOOL highCadence=_modeRefresh>=90 && (_rateSamples<4 || _rateAccumulator<=0.0125);
     BOOL cadenceOk=on && highCadence;
@@ -250,7 +260,7 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
     BOOL conceptualMid=(_pacer.tick&1) && _pacer.pending==next;
     BOOL beforeDeadline=CACurrentMediaTime()<update.targetTimestamp;
     // At high refresh reserve alternate slots even when the mode is Off.
-    if(!highCadence) _pacer.tick&=~(uint64_t)1;
+    if(raw || !highCadence) _pacer.tick&=~(uint64_t)1;
     id<CAMetalDrawable> drawable=update.drawable;
     if(_displayInFlight>=2 || !drawable) {
         [self record:@"skip" frame:next at:now extra:drawable?@"display_busy":@"no_drawable"];
@@ -264,7 +274,11 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
         [self record:@"skip" frame:next at:now extra:!on?@"off_slot":!beforeDeadline?@"deadline":candidate!=next?@"not_ready":@"no_midpoint_slot"];
     }
     BOOL repeat=kind==PTSkip && cadenceOk && conceptualMid && beforeDeadline && _pacer.real>0;
-    id<MTLTexture> src=kind==PTReal?_frames[proposed.real%Count]:
+    // Raw advances through distinct half-step images every callback, but
+    // has no interpolation, alternating slot policy, or prediction queue.
+    uint64_t rawIndex=proposed.real;
+    id<MTLTexture> rawSource=(rawIndex&1)?_midpoints[((rawIndex+1)/2)%Count]:_frames[(rawIndex/2)%Count];
+    id<MTLTexture> src=kind==PTReal?(raw?rawSource:_frames[proposed.real%Count]):
         kind==PTGenerated?(_mode.selectedSegmentIndex==1?_midpoints[next%Count]:_ready):
         repeat?_frames[_pacer.real%Count]:nil;
     if(src) {
@@ -297,6 +311,13 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
         uint64_t epoch=_epoch, sequence=_callback, frame=repeat?_pacer.real:next;
         NSString *type=kind==PTReal?@"real":kind==PTGenerated?@"midpoint":@"repeat";
         NSString *detail=[NSString stringWithFormat:@"%@ slot=%llu",type,(unsigned long long)sequence];
+        [command addScheduledHandler:^(id<MTLCommandBuffer> cb) {
+            (void)cb;
+            CFTimeInterval t=CACurrentMediaTime();
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(self->_epoch==epoch) [self record:@"draw_scheduled" frame:frame at:t extra:detail];
+            });
+        }];
         [command addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             BOOL ok=cb.status==MTLCommandBufferStatusCompleted;
             CFTimeInterval t=CACurrentMediaTime();
@@ -318,12 +339,14 @@ static BOOL PTBox(int x,int y,int left) { return x>=left && x<left+44 && y>=52 &
         CFTimeInterval submit=CACurrentMediaTime();
         [command commit];
         [drawable present];  // CAMetalDisplayLink owns timing.
-        [self record:@"drawable_submit" frame:frame at:submit extra:detail];
+        [self record:@"drawable_submit" frame:frame at:submit extra:
+            [NSString stringWithFormat:@"%@ deadline_slack_ms=%.3f present_return_ms=%.3f",
+                detail,(update.targetTimestamp-submit)*1000,(CACurrentMediaTime()-submit)*1000]];
         if(kind==PTReal && cadenceOk) [self generate:_pacer.real+1];
     }
     if(now-_start>=1) {
         double t=now-_start;
-        NSString *mode=_fault?@"MetalFX error":_mode.selectedSegmentIndex==2?@"MetalFX":
+        NSString *mode=raw?@"Raw 120":_mode.selectedSegmentIndex==2?(_fault?@"MetalFX error":@"MetalFX"):
             _mode.selectedSegmentIndex==1?@"Precomputed":@"Off";
         _status.text=[NSString stringWithFormat:@"%@ | callback ~%.0f Hz | panel max %lu\nGPU generated %.0f/s | submitted %.0f real + %.0f mid/s\nActual present: %.0f real + %.0f mid/s | no timestamp %lu",mode,
             _rateAccumulator>0?1./_rateAccumulator:0.,(unsigned long)_modeRefresh,_generatedDone/t,
