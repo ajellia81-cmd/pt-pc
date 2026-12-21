@@ -303,8 +303,8 @@ jobs:
           done
       - name: Apply experimental 30-to-60 game presentation
         run: |
-          git fetch --no-tags origin 2d3be59fd32a1ad3f7e90ba3ea766b7411239d41
-          git show 2d3be59fd32a1ad3f7e90ba3ea766b7411239d41:ios-backports/ios-game-fg30.patch > ios-game-fg30.patch
+          git fetch --no-tags origin a7cc26479395c2f9af1ccf6abb5c055066887eb2
+          git show a7cc26479395c2f9af1ccf6abb5c055066887eb2:ios-backports/ios-game-fg60-linked.patch > ios-game-fg30.patch
           git -C source/build/port-src apply --check "$GITHUB_WORKSPACE/ios-game-fg30.patch"
           git -C source/build/port-src apply "$GITHUB_WORKSPACE/ios-game-fg30.patch"
           grep -F 'CAFrameRateRangeMake(30,60,60)' source/build/port-src/src/engine/render/upscale/ios_frame_present.mm
@@ -416,7 +416,7 @@ jobs:
           shasum -a 256 package/PT-iPhone-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: pt-iphone-metalfx-fg30-game-test
+          name: pt-iphone-metalfx-fps-linked
           path: package/PT-iPhone-unsigned.ipa
           retention-days: 7
           if-no-files-found: error
