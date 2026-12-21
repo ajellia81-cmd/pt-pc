@@ -23,3 +23,11 @@ Follow-up: `Raw 120` submits a distinct precomputed image per display callback w
 No interpolation in either Raw run. Latency 1: 1013 submissions and GPU completions, 578 positive timestamps, 432 zero timestamps, 3 callbacks outside the capture; 68.6 displayed FPS. Latency 2: 986/986, 554 positive, 429 zero, 3 outside the capture; 67.6 displayed FPS. Both submitted about 120 FPS with median ~8.2 ms deadline margin, no app-level skips, and a strong alternating pattern in dropped slots. Raising latency alone does not resolve this; MetalFX generation is not required to reproduce it. Do not merge with the game.
 
 Next probe (run 50699310149): use Raw 120 at Latency 1, and sample Direct, Queued, Small and Small Q for 5 seconds each. Direct is the baseline; Queued uses the command buffer's untimed presentation; Small reduces drawable size with direct presentation; Small Q combines both. Share the trace after all four windows. These changes do not affect the game.
+
+## Device resolution ladder and actual MetalFX presentation
+
+2026-12-21, probe run 50700022809. At Latency 1, Raw 120 measured 76.6, 69.2, 68.3, 68.5, 68.8 and 119.9 displayed FPS at 100%, 83%, 67%, 50%, 33% and 17% respectively. The earlier Direct/Queued comparison measured about 70 FPS at 2868×1320 and 119.9 at 478×220 with either presentation call.
+
+At 478×220, Precomputed showed 119.88 FPS (59.94 real and 59.94 midpoint); MetalFX showed 119.76 FPS (59.88 real and 59.88 generated) over 8.5 seconds. The MetalFX trace has 508 real and 508 generated positive presentation timestamps, strict alternation, no zero timestamps among completed callbacks and no app skips. One display interval was 25 ms. There were 1019 submissions and 1016 presentation callbacks by the end of the capture. Compare scanout timestamps, not GPU totals; the original private CSV is not committed.
+
+Probe criterion for cadence is met at this output size only. No claim of native/usable resolution performance or game integration: no game code changed, and visual confirmation of the displayed MetalFX run at this resolution is separate from the trace.
